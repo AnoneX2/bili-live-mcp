@@ -19,6 +19,7 @@ from ..live.video import Frame, FrameGrabber
 from ..retention import PRUNE_INTERVAL_SEC, prune as prune_records
 from ..util.log import get_logger
 from .observer import RoomObserver
+from .sessions import SessionStore
 
 logger = get_logger("core.manager")
 
@@ -29,6 +30,7 @@ class RoomManager:
     def __init__(self, cfg: Config, *, asr: Optional[XASREngine] = None):
         self._cfg = cfg
         self._asr: XASREngine = asr or XASREngine(cfg)
+        self._sessions = SessionStore(cfg)
         self._session: Optional[aiohttp.ClientSession] = None
         self._api: Optional[BiliAPI] = None
         self._observers: Dict[int, RoomObserver] = {}
@@ -55,6 +57,10 @@ class RoomManager:
     @property
     def asr(self) -> XASREngine:
         return self._asr
+
+    @property
+    def sessions(self) -> SessionStore:
+        return self._sessions
 
     async def start(self, *, warmup_asr: bool = True) -> None:
         if self._started:

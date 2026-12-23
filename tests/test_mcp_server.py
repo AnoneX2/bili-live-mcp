@@ -218,6 +218,9 @@ async def test_mcp_tools_direct_invocation(tmp_path, monkeypatch):
         "get_live_snapshot",
         "get_live_frame",
         "search_live_history",
+        "list_sessions",
+        "get_session_timeline",
+        "search_sessions",
     } <= names
 
     # Call watch_room
@@ -256,6 +259,43 @@ async def test_mcp_tools_direct_invocation(tmp_path, monkeypatch):
     )
     b64_meta = json.loads(frame_b64[0].text)
     assert "jpeg_base64" in b64_meta
+
+    # Write an archived session and verify history MCP tools
+    sessions_dir = cfg.data_path / "sessions"
+    sessions_dir.mkdir(parents=True, exist_ok=True)
+    now_ts = time.time()
+    (sessions_dir / "777000-20261222-210000.json").write_text(
+        json.dumps(
+            {
+                "room_id": 777000,
+                "uname": "Streamer_777000",
+                "alias": "Demo",
+                "title": "昨晚回顾测试",
+                "started_at": now_ts - 3600,
+                "ended_at": now_ts - 1800,
+                "duration_sec": 1800,
+                "transcript": [
+                    {"ts": now_ts - 3500, "text": "昨晚聊了MCP架构", "duration": 2.0, "skipped": False}
+                ],
+                "danmaku": [],
+                "super_chats": [],
+                "counts": {"transcript": 1, "danmaku": 0, "super_chat": 0},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    listed = json.loads(_blocks(await mcp.call_tool("list_sessions", {"query": "Demo"}))[0].text)
+    assert listed["count"] == 1
+    sid = listed["sessions"][0]["session_id"]
+
+    tl = json.loads(_blocks(await mcp.call_tool("get_session_timeline", {"session_id": sid}))[0].text)
+    assert "昨晚聊了MCP架构" in tl["timeline_text"]
+
+    searched = json.loads(_blocks(await mcp.call_tool("search_sessions", {"query": "MCP架构"}))[0].text)
+    assert searched["count"] == 1
+    assert searched["hits"][0]["session_id"] == sid
 
 
 @pytest.mark.asyncio

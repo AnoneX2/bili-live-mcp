@@ -21,11 +21,15 @@ Read-only **Model Context Protocol (MCP)** server that gives AI agents (Pi, Deep
 | `list_watched_rooms()` | List all watched rooms, live state, stream health, and buffered counts. |
 | `get_live_snapshot(room_id, window_sec=300, since_ts=0, max_danmaku=50, max_chars=6000, include_frame=False, fresh_frame=False)` | Fetch merged chronological `[主播]` + `[弹幕]`/`[SC]` timeline + `latest_ts` cursor for incremental polling. Defaults `include_frame=False` for text-only agents. |
 | `get_live_frame(room_id, fresh=True, return_format="image")` | Capture a JPEG frame (works on both watched and unwatched live rooms). `return_format`: `image` (MCP `ImageContent`), `file` (saved path), or `base64` (JSON). |
-| `search_live_history(room_id, query, kind="all", limit=20)` | Case-insensitive search across the entire buffered live session (up to 4,000 speech lines + 1,500 danmaku). |
+| `search_live_history(room_id, query, kind="all", limit=20)` | Case-insensitive search across the current live session buffer (up to 6,000 speech lines + 5,000 danmaku + 1,000 SCs). |
+| `list_sessions(room_id=0, query="", days=7, limit=20)` | List archived past (and checkpointed) live sessions with streamer name, alias, title, time range, and counts. |
+| `get_session_timeline(session_id, start_min=0, duration_min=30, after_ts=0, include_danmaku=False, include_super_chats=True, max_chars=8000)` | Read chronological time slices of an archived session (defaults to speech + SCs for low-token summaries; supports pagination via `next_after_ts` / `next_start_min`). |
+| `search_sessions(query, room_id=0, session_id="", kind="all", days=7, limit=30)` | Search across archived sessions and return matching timestamps + `offset_min` to jump right into surrounding context. |
 
 **Resources**:
 - `bili://rooms` — JSON status of watched rooms
 - `bili://room/{room_id}/timeline` — rendered timeline text for a watched room
+- `bili://sessions` — JSON summary of recent archived live sessions
 
 ---
 
@@ -128,7 +132,8 @@ Works out of the box without `config.yaml` (copy `config.example.yaml` to `confi
 | `BILI_MCP_TRANSPORT` | `streamable-http` | `streamable-http` or `stdio` |
 | `BILI_MCP_ROOMS` | *(empty)* | Comma-separated room IDs to pre-watch on boot |
 | `BILI_MCP_MAX_ROOMS` | `3` | Max concurrent watched rooms |
-| `BILI_MCP_IDLE_UNWATCH_SEC` | `0` | Auto-stop rooms idle for N seconds (`0` = disabled) |
+| `BILI_MCP_IDLE_UNWATCH_SEC` | `0` | Auto-stop rooms idle for N seconds (`0` = disabled, keep `0` for 24/7 pre-watching) |
+| `BILI_MCP_RETENTION_DAYS` | `7` | Days to retain archived sessions & transcripts (`0` = keep forever) |
 | `ASR_MODE` | `segment` | `segment` (VAD) or `stream` (low latency) |
 | `XASR_THREADS` | `2` | ONNX Runtime CPU threads |
 | `XASR_DOWNLOAD_SOURCE` | `huggingface` | `huggingface` (overseas) or `modelscope` (China) |

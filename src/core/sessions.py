@@ -1,0 +1,457 @@
+# -*- coding: utf-8 -*-
+"""Read-only query store for archived live stream sessions (`data/sessions/*.json`)."""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from ..config import Config
+from ..util.timezone import format_timestamp
+from .context import _one_line
+
+_SAFE_SESSION_ID_RE = re.compile(r"^[0-9]+-[0-9]{8}-[0-9]{6}$|^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
+
+
+def _extract_entries(
+    dump: Dict[str, Any],
+    *,
+    include_speech: bool = True,
+    include_danmaku: bool = True,
+    include_super_chats: bool = True,
+) -> List[Dict[str, Any]]:
+    """Extract normalized chronological entries from a session dump (supports legacy & new schema)."""
+    entries: List[Dict[str, Any]] = []
+
+    if include_speech:
+        for item in dump.get("transcript") or []:
+            if not isinstance(item, dict) or item.get("skipped"):
+                continue
+            text = _one_line(str(item.get("text") or ""))
+            if not text:
+                continue
+            try:
+                ts = float(item["ts"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            entries.append(
+                {
+                    "ts": round(ts, 3),
+                    "time": format_timestamp(ts, "%H:%M:%S"),
+                    "kind": "speech",
+                    "uname": "",
+                    "text": text,
+                }
+            )
+
+    seen_sc: set[Tuple[float, str, str]] = set()
+    if include_super_chats:
+        for item in dump.get("super_chats") or []:
+            if not isinstance(item, dict):
+                continue
+            text = _one_line(str(item.get("text") or ""))
+            if not text:
+                continue
+            try:
+                ts = float(item["ts"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            uname = _one_line(str(item.get("uname") or ""))
+            key = (round(ts, 3), uname, text)
+            if key in seen_sc:
+                continue
+            seen_sc.add(key)
+            entries.append(
+                {
+                    "ts": round(ts, 3),
+                    "time": format_timestamp(ts, "%H:%M:%S"),
+                    "kind": "super_chat",
+                    "uname": uname,
+                    "text": text,
+                }
+            )
+
+    for item in dump.get("danmaku") or []:
+        if not isinstance(item, dict):
+            continue
+        raw_kind = str(item.get("kind") or "danmaku")
+        is_sc = raw_kind == "super_chat"
+        if is_sc and not include_super_chats:
+            continue
+        if not is_sc and not include_danmaku:
+            continue
+        text = _one_line(str(item.get("text") or ""))
+        if not text:
+            continue
+        try:
+            ts = float(item["ts"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        uname = _one_line(str(item.get("uname") or ""))
+        if is_sc:
+            key = (round(ts, 3), uname, text)
+            if key in seen_sc:
+                continue
+            seen_sc.add(key)
+        entries.append(
+            {
+                "ts": round(ts, 3),
+                "time": format_timestamp(ts, "%H:%M:%S"),
+                "kind": "super_chat" if is_sc else "danmaku",
+                "uname": uname,
+                "text": text,
+            }
+        )
+
+    entries.sort(key=lambda e: e["ts"])
+    return entries
+
+
+def _session_base_ts(dump: Dict[str, Any], entries: Optional[List[Dict[str, Any]]] = None) -> float:
+    try:
+        started = float(dump.get("started_at") or 0.0)
+        if started > 0:
+            return started
+    except (TypeError, ValueError):
+        pass
+    if entries:
+        return float(entries[0]["ts"])
+    return 0.0
+
+
+def _session_summary(session_id: str, dump: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        started_at = float(dump.get("started_at") or 0.0)
+    except (TypeError, ValueError):
+        started_at = 0.0
+    try:
+        ended_at = float(dump.get("ended_at") or started_at)
+    except (TypeError, ValueError):
+        ended_at = started_at
+    try:
+        duration_sec = float(dump.get("duration_sec") or max(0.0, ended_at - started_at))
+    except (TypeError, ValueError):
+        duration_sec = max(0.0, ended_at - started_at)
+
+    counts = dump.get("counts") or {}
+    t_count = int(
+        counts.get("transcript")
+        if "transcript" in counts
+        else sum(1 for x in (dump.get("transcript") or []) if not x.get("skipped") and x.get("text"))
+    )
+    sc_list = dump.get("super_chats") or []
+    dm_list = dump.get("danmaku") or []
+    sc_in_dm = sum(1 for x in dm_list if isinstance(x, dict) and x.get("kind") == "super_chat")
+    sc_count = int(counts.get("super_chat") if "super_chat" in counts else (len(sc_list) + sc_in_dm))
+    dm_count = int(counts.get("danmaku") if "danmaku" in counts else max(0, len(dm_list) - sc_in_dm))
+
+    return {
+        "session_id": session_id,
+        "room_id": int(dump.get("room_id") or 0),
+        "uname": str(dump.get("uname") or ""),
+        "alias": str(dump.get("alias") or ""),
+        "title": str(dump.get("title") or ""),
+        "area_name": str(dump.get("area_name") or ""),
+        "live_time": str(dump.get("live_time") or ""),
+        "started_at": round(started_at, 1),
+        "started_time": format_timestamp(started_at, "%Y-%m-%d %H:%M:%S") if started_at > 0 else "",
+        "ended_at": round(ended_at, 1),
+        "ended_time": format_timestamp(ended_at, "%Y-%m-%d %H:%M:%S") if ended_at > 0 else "",
+        "duration_sec": round(duration_sec, 1),
+        "duration_min": round(duration_sec / 60.0, 1),
+        "counts": {
+            "transcript": t_count,
+            "danmaku": dm_count,
+            "super_chat": sc_count,
+        },
+    }
+
+
+class SessionStore:
+    """Reads and searches archived live sessions stored under `data/sessions/`."""
+
+    def __init__(self, cfg: Config):
+        self._cfg = cfg
+
+    @property
+    def directory(self) -> Path:
+        return self._cfg.data_path / "sessions"
+
+    def _resolve_path(self, session_id: str) -> Path:
+        sid = (session_id or "").strip()
+        if sid.endswith(".json"):
+            sid = sid[:-5]
+        if not sid or not _SAFE_SESSION_ID_RE.match(sid) or ".." in sid:
+            raise ValueError(f"invalid session_id: {session_id}")
+        base = self.directory.resolve()
+        candidate = (base / f"{sid}.json").resolve()
+        if candidate.parent != base:
+            raise ValueError(f"invalid session_id: {session_id}")
+        if not candidate.is_file():
+            raise FileNotFoundError(f"session archive not found: {sid}")
+        return candidate
+
+    def _load_file(self, path: Path) -> Optional[Dict[str, Any]]:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def _iter_session_files(self, room_id: Optional[int] = None) -> List[Path]:
+        if not self.directory.is_dir():
+            return []
+        pattern = f"{int(room_id)}-*.json" if room_id is not None and int(room_id) > 0 else "*.json"
+        try:
+            files = list(self.directory.glob(pattern))
+        except OSError:
+            return []
+        files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        return files
+
+    # ---------------------------------------------------------------- Public Queries
+
+    def list_sessions(
+        self,
+        *,
+        room_id: Optional[int] = None,
+        query: str = "",
+        days: int = 7,
+        limit: int = 20,
+        now: Optional[float] = None,
+    ) -> List[Dict[str, Any]]:
+        now = now if now is not None else time.time()
+        cutoff = (now - days * 86400.0) if days and days > 0 else 0.0
+        needle = (query or "").strip().lower()
+        limit = max(1, min(int(limit), 100))
+
+        results: List[Dict[str, Any]] = []
+        for file in self._iter_session_files(room_id=room_id):
+            dump = self._load_file(file)
+            if dump is None:
+                continue
+            summary = _session_summary(file.stem, dump)
+            if room_id is not None and int(room_id) > 0 and summary["room_id"] != int(room_id):
+                continue
+            ref_ts = max(summary["ended_at"], summary["started_at"])
+            if cutoff > 0 and ref_ts > 0 and ref_ts < cutoff:
+                continue
+            if needle:
+                haystack = " ".join(
+                    [
+                        summary["session_id"],
+                        str(summary["room_id"]),
+                        summary["uname"],
+                        summary["alias"],
+                        summary["title"],
+                        summary["area_name"],
+                        summary["live_time"],
+                    ]
+                ).lower()
+                if needle not in haystack:
+                    continue
+            results.append(summary)
+
+        results.sort(key=lambda item: item["started_at"], reverse=True)
+        return results[:limit]
+
+    def get_session_timeline(
+        self,
+        session_id: str,
+        *,
+        start_min: float = 0.0,
+        duration_min: float = 30.0,
+        after_ts: float = 0.0,
+        include_danmaku: bool = False,
+        include_super_chats: bool = True,
+        max_chars: int = 8000,
+        max_danmaku: int = 80,
+    ) -> Dict[str, Any]:
+        path = self._resolve_path(session_id)
+        dump = self._load_file(path)
+        if dump is None:
+            raise ValueError(f"failed to parse session archive: {session_id}")
+
+        summary = _session_summary(path.stem, dump)
+        entries = _extract_entries(
+            dump,
+            include_speech=True,
+            include_danmaku=include_danmaku,
+            include_super_chats=include_super_chats,
+        )
+        base_ts = _session_base_ts(dump, entries)
+
+        start_min = max(0.0, float(start_min))
+        duration_min = float(duration_min)
+        win_start = base_ts + start_min * 60.0 if base_ts > 0 else 0.0
+        win_end = (win_start + duration_min * 60.0) if (base_ts > 0 and duration_min > 0) else 0.0
+
+        in_window: List[Dict[str, Any]] = []
+        has_later_entries = False
+        for entry in entries:
+            ts = entry["ts"]
+            if after_ts > 0 and ts <= after_ts:
+                continue
+            if win_start > 0 and ts < win_start:
+                continue
+            if win_end > 0 and ts >= win_end:
+                has_later_entries = True
+                continue
+            in_window.append(entry)
+
+        picked: List[Dict[str, Any]] = []
+        lines: List[str] = []
+        chars = 0
+        dm_count = 0
+        truncated = False
+        first_dropped_ts: Optional[float] = None
+
+        for entry in in_window:
+            is_dm = entry["kind"] == "danmaku"
+            if is_dm and max_danmaku >= 0 and dm_count >= max_danmaku:
+                continue
+            offset_min = max(0.0, (entry["ts"] - base_ts) / 60.0) if base_ts > 0 else 0.0
+            tag_offset = f"+{int(offset_min)}m"
+            if entry["kind"] == "speech":
+                line = f"- [{entry['time']} {tag_offset}][主播] {entry['text']}"
+            elif entry["kind"] == "super_chat":
+                line = f"- [{entry['time']} {tag_offset}][SC] {entry['uname']}: {entry['text']}"
+            else:
+                line = f"- [{entry['time']} {tag_offset}][弹幕] {entry['uname']}: {entry['text']}"
+
+            cost = len(line) + 1
+            if max_chars > 0 and picked and chars + cost > max_chars:
+                truncated = True
+                first_dropped_ts = entry["ts"]
+                break
+
+            item_with_offset = {**entry, "offset_min": round(offset_min, 2)}
+            picked.append(item_with_offset)
+            lines.append(line)
+            chars += cost
+            if is_dm:
+                dm_count += 1
+
+        next_start_min: Optional[float] = None
+        next_after_ts: Optional[float] = None
+        if truncated and picked:
+            next_after_ts = picked[-1]["ts"]
+            if first_dropped_ts is not None and base_ts > 0:
+                next_start_min = round(max(start_min, (first_dropped_ts - base_ts) / 60.0), 2)
+        elif has_later_entries and duration_min > 0:
+            next_start_min = round(start_min + duration_min, 2)
+
+        if truncated:
+            lines.append("...（本时间片因字数预算截断，请传入 next_after_ts 或 next_start_min 继续向后读取）")
+
+        return {
+            "session": summary,
+            "window": {
+                "start_min": start_min,
+                "duration_min": duration_min,
+                "after_ts": after_ts or None,
+                "include_danmaku": include_danmaku,
+                "include_super_chats": include_super_chats,
+            },
+            "timeline_text": "\n".join(lines),
+            "items": picked,
+            "truncated": truncated,
+            "has_more": bool(truncated or has_later_entries),
+            "next_start_min": next_start_min,
+            "next_after_ts": next_after_ts,
+            "counts": {
+                "returned": len(picked),
+                "matched_in_window": len(in_window),
+                "total_filtered_entries": len(entries),
+            },
+        }
+
+    def search_sessions(
+        self,
+        query: str,
+        *,
+        room_id: Optional[int] = None,
+        session_id: Optional[str] = None,
+        kind: str = "all",  # all | speech | danmaku | super_chat
+        days: int = 7,
+        limit: int = 30,
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        needle = (query or "").strip().lower()
+        if not needle:
+            return {"query": query, "kind": kind, "count": 0, "hits": []}
+        if kind not in {"all", "speech", "danmaku", "super_chat"}:
+            raise ValueError(f"invalid kind: {kind} (expected all|speech|danmaku|super_chat)")
+
+        now = now if now is not None else time.time()
+        cutoff = (now - days * 86400.0) if days and days > 0 else 0.0
+        limit = max(1, min(int(limit), 100))
+
+        if session_id:
+            files = [self._resolve_path(session_id)]
+        else:
+            files = self._iter_session_files(room_id=room_id)
+
+        include_speech = kind in {"all", "speech"}
+        include_danmaku = kind in {"all", "danmaku"}
+        include_sc = kind in {"all", "danmaku", "super_chat"}
+
+        hits: List[Dict[str, Any]] = []
+        searched_sessions = 0
+        for file in files:
+            dump = self._load_file(file)
+            if dump is None:
+                continue
+            summary = _session_summary(file.stem, dump)
+            if not session_id:
+                if room_id is not None and int(room_id) > 0 and summary["room_id"] != int(room_id):
+                    continue
+                ref_ts = max(summary["ended_at"], summary["started_at"])
+                if cutoff > 0 and ref_ts > 0 and ref_ts < cutoff:
+                    continue
+
+            searched_sessions += 1
+            entries = _extract_entries(
+                dump,
+                include_speech=include_speech,
+                include_danmaku=include_danmaku,
+                include_super_chats=include_sc,
+            )
+            base_ts = _session_base_ts(dump, entries)
+
+            for entry in entries:
+                haystack = f"{entry['uname']} {entry['text']}".lower()
+                if needle not in haystack:
+                    continue
+                offset_min = round(max(0.0, (entry["ts"] - base_ts) / 60.0), 2) if base_ts > 0 else 0.0
+                hits.append(
+                    {
+                        "session_id": summary["session_id"],
+                        "room_id": summary["room_id"],
+                        "uname": summary["uname"],
+                        "alias": summary["alias"],
+                        "title": summary["title"],
+                        "started_time": summary["started_time"],
+                        "offset_min": offset_min,
+                        "ts": entry["ts"],
+                        "time": entry["time"],
+                        "kind": entry["kind"],
+                        "sender": entry["uname"],
+                        "text": entry["text"],
+                    }
+                )
+                if len(hits) >= limit:
+                    break
+            if len(hits) >= limit:
+                break
+
+        return {
+            "query": query,
+            "kind": kind,
+            "searched_sessions": searched_sessions,
+            "count": len(hits),
+            "hits": hits,
+        }

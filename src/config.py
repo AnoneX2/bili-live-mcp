@@ -108,6 +108,10 @@ class ContextConfig:
     max_danmaku: int = 80
     max_chars: int = 8000
     history_danmaku: int = 0
+    # Per-session in-memory & archive caps (SCs are stored separately and never evicted by danmaku).
+    session_transcript_limit: int = 6000
+    session_danmaku_limit: int = 5000
+    session_super_chat_limit: int = 1000
 
 
 @dataclass
@@ -244,6 +248,8 @@ def _apply_env(cfg: Config) -> None:
         cfg.app.max_concurrent_rooms = int(v)
     if v := os.environ.get("BILI_MCP_IDLE_UNWATCH_SEC"):
         cfg.app.idle_unwatch_sec = float(v)
+    if v := os.environ.get("BILI_MCP_RETENTION_DAYS"):
+        cfg.app.retention_days = int(v)
     if v := os.environ.get("BILI_MCP_DATA_DIR"):
         cfg.app.data_dir = v.strip()
     if v := os.environ.get("BILI_MCP_LOG_DIR"):

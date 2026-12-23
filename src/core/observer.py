@@ -424,7 +424,11 @@ class RoomObserver:
     def _write_dump(self, dump: dict, final: bool) -> bool:
         try:
             counts = dump.get("counts") or {}
-            if not counts.get("transcript") and not counts.get("danmaku"):
+            if (
+                not counts.get("transcript")
+                and not counts.get("danmaku")
+                and not counts.get("super_chat")
+            ):
                 return False
             stamp = format_timestamp(
                 float(dump.get("started_at") or time.time()), "%Y%m%d-%H%M%S"
@@ -436,18 +440,30 @@ class RoomObserver:
             tmp.replace(path)
             if final:
                 logger.info(
-                    "[%s] 本场结束：语音 %d 句 / 弹幕 %d 条，存档 %s",
-                    self.label, counts.get("transcript", 0), counts.get("danmaku", 0), path,
+                    "[%s] 本场结束：语音 %d 句 / 弹幕 %d 条 / SC %d 条，存档 %s",
+                    self.label,
+                    counts.get("transcript", 0),
+                    counts.get("danmaku", 0),
+                    counts.get("super_chat", 0),
+                    path,
                 )
             return True
         except OSError as exc:
             logger.warning("[%s] 本场上下文存档失败: %s", self.label, exc)
             return False
 
-    def _write_session(self, ctx: RoomContext, final: bool) -> bool:
-        return self._write_dump(
-            ctx.export_session(self.room_id, self.title, live_time=self._live_time), final
+    def _export_dump(self, ctx: RoomContext) -> dict:
+        return ctx.export_session(
+            self.room_id,
+            self.title,
+            live_time=self._live_time,
+            uname=self.uname,
+            alias=self.alias,
+            area_name=self.area_name,
         )
+
+    def _write_session(self, ctx: RoomContext, final: bool) -> bool:
+        return self._write_dump(self._export_dump(ctx), final)
 
     def _restore_context(self, info: RoomInfo) -> Optional[RoomContext]:
         if not info.live_time:
@@ -488,7 +504,7 @@ class RoomObserver:
             except asyncio.TimeoutError:
                 pass
             try:
-                dump = ctx.export_session(self.room_id, self.title, live_time=self._live_time)
+                dump = self._export_dump(ctx)
                 await asyncio.to_thread(self._write_dump, dump, False)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("[%s] 定期存档失败: %s", self.label, exc)

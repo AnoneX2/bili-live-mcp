@@ -67,6 +67,10 @@ context:
   max_danmaku: 80
   max_chars: 8000
   history_danmaku: 0
+  # Per-session archive & memory limits (SuperChats are kept separately and never evicted by danmaku)
+  session_transcript_limit: 6000
+  session_danmaku_limit: 5000
+  session_super_chat_limit: 1000
 
 mcp:
   # streamable-http (recommended for cloud VPS) | stdio (local single-client)

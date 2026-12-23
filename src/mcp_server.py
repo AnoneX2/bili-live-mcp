@@ -29,13 +29,13 @@ logger = get_logger("mcp")
 
 SERVER_INSTRUCTIONS = (
     "Read-only Bilibili live stream perception server. "
-    "Use get_room_info to inspect a room without starting streams, "
-    "watch_room to begin background speech-to-text (X-ASR) + danmaku collection, "
-    "get_live_snapshot to fetch the merged speech/danmaku timeline (pass since_ts for incremental polling; "
-    "set include_frame=true only if you support image inputs), "
-    "get_live_frame to capture a single video frame on demand, "
-    "search_live_history to search earlier parts of the current live session, "
-    "and unwatch_room when done to free server resources."
+    "For LIVE streams: use get_room_info to check status, watch_room to begin background ASR + danmaku collection, "
+    "get_live_snapshot to fetch merged speech/danmaku timeline (pass since_ts for incremental polling; "
+    "set include_frame=true only if you support image inputs), get_live_frame to grab a frame on demand, "
+    "search_live_history to search the current live session, and unwatch_room when done. "
+    "For PAST / OFFLINE streams (e.g. 'what happened last night?'): use list_sessions to find archived session_ids, "
+    "get_session_timeline to read chronological time slices (default speech + SuperChats, pass next_start_min/next_after_ts to page), "
+    "and search_sessions to jump directly to matching moments across past sessions."
 )
 
 
@@ -290,7 +290,7 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
         name="search_live_history",
         description=(
             "Search earlier speech transcripts and/or danmaku in a watched room's current live session "
-            "using case-insensitive substring matching. kind: 'all' | 'speech' | 'danmaku'."
+            "using case-insensitive substring matching. kind: 'all' | 'speech' | 'danmaku' | 'super_chat'."
         ),
     )
     async def search_live_history(
@@ -299,13 +299,109 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
         kind: str = "all",
         limit: int = 20,
     ) -> str:
-        if kind not in {"all", "speech", "danmaku"}:
-            return _json_text({"error": f"invalid kind: {kind} (expected all|speech|danmaku)"})
+        if kind not in {"all", "speech", "danmaku", "super_chat"}:
+            return _json_text(
+                {"error": f"invalid kind: {kind} (expected all|speech|danmaku|super_chat)"}
+            )
         try:
             res = manager.search_history(room_id, query, kind=kind, limit=limit)
             return _json_text(res)
         except Exception as exc:  # noqa: BLE001
             return _json_text({"error": str(exc), "room_id": room_id})
+
+    # ---------------------------------------------------------------- Archived Session History Tools
+
+    @mcp.tool(
+        name="list_sessions",
+        description=(
+            "List archived past (and checkpointed) live stream sessions stored on disk. "
+            "Use this to answer questions about previous/offline streams (e.g. 'what did streamer A talk about last night?'). "
+            "Filter optionally by room_id, query (matches streamer name/alias/title/area), and trailing days (0 = all)."
+        ),
+    )
+    async def list_sessions(
+        room_id: int = 0,
+        query: str = "",
+        days: int = 7,
+        limit: int = 20,
+    ) -> str:
+        try:
+            rid = room_id if room_id > 0 else None
+            sessions = await asyncio.to_thread(
+                manager.sessions.list_sessions,
+                room_id=rid,
+                query=query,
+                days=days,
+                limit=limit,
+            )
+            return _json_text({"count": len(sessions), "sessions": sessions})
+        except Exception as exc:  # noqa: BLE001
+            return _json_text({"error": str(exc)})
+
+    @mcp.tool(
+        name="get_session_timeline",
+        description=(
+            "Read a chronological time slice of an archived live session by session_id (from list_sessions). "
+            "Defaults to speech + SuperChats only (include_danmaku=false) so you can summarize long streams with low tokens; "
+            "set include_danmaku=true to include regular audience danmaku. "
+            "Use start_min + duration_min (0 = until end) and follow next_after_ts / next_start_min when has_more=true."
+        ),
+    )
+    async def get_session_timeline(
+        session_id: str,
+        start_min: float = 0.0,
+        duration_min: float = 30.0,
+        after_ts: float = 0.0,
+        include_danmaku: bool = False,
+        include_super_chats: bool = True,
+        max_chars: int = 8000,
+        max_danmaku: int = 80,
+    ) -> str:
+        try:
+            res = await asyncio.to_thread(
+                manager.sessions.get_session_timeline,
+                session_id,
+                start_min=start_min,
+                duration_min=duration_min,
+                after_ts=after_ts,
+                include_danmaku=include_danmaku,
+                include_super_chats=include_super_chats,
+                max_chars=max_chars,
+                max_danmaku=max_danmaku,
+            )
+            return _json_text(res)
+        except Exception as exc:  # noqa: BLE001
+            return _json_text({"error": str(exc), "session_id": session_id})
+
+    @mcp.tool(
+        name="search_sessions",
+        description=(
+            "Search archived live sessions for a keyword/phrase across one session_id or all recent sessions. "
+            "Returns matching lines with session_id and offset_min so you can expand surrounding context via get_session_timeline. "
+            "kind: 'all' | 'speech' | 'danmaku' | 'super_chat'."
+        ),
+    )
+    async def search_sessions(
+        query: str,
+        room_id: int = 0,
+        session_id: str = "",
+        kind: str = "all",
+        days: int = 7,
+        limit: int = 30,
+    ) -> str:
+        try:
+            res = await asyncio.to_thread(
+                manager.sessions.search_sessions,
+                query,
+                room_id=room_id if room_id > 0 else None,
+                session_id=session_id.strip() or None,
+                kind=kind,
+                days=days,
+                limit=limit,
+            )
+            return _json_text(res)
+        except Exception as exc:  # noqa: BLE001
+            return _json_text({"error": str(exc), "query": query})
 
     # ---------------------------------------------------------------- Resources
 
@@ -317,6 +413,16 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
     )
     async def resource_watched_rooms() -> str:
         return _json_text({"rooms": manager.list_rooms()})
+
+    @mcp.resource(
+        "bili://sessions",
+        name="archived_sessions",
+        description="JSON summary list of recent archived live stream sessions.",
+        mime_type="application/json",
+    )
+    async def resource_archived_sessions() -> str:
+        sessions = await asyncio.to_thread(manager.sessions.list_sessions, days=7, limit=20)
+        return _json_text({"count": len(sessions), "sessions": sessions})
 
     @mcp.resource(
         "bili://room/{room_id}/timeline",

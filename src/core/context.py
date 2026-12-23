@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Live room context buffer: speech transcripts, danmaku/SC, timeline & search."""
+"""Live room context buffer: speech transcripts, danmaku, protected SCs, timeline & search."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import re
 import time
 from collections import deque
 from dataclasses import dataclass
-from typing import Any, Deque, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, List, Optional
 
 from ..config import Config
 from ..util.timezone import format_timestamp
@@ -42,8 +42,13 @@ class RoomContext:
 
     def __init__(self, cfg: Config):
         self._cfg = cfg
-        self.transcript: Deque[TranscriptLine] = deque(maxlen=4000)
-        self.danmaku: Deque[DanmakuLine] = deque(maxlen=1500)
+        t_lim = max(500, int(getattr(cfg.context, "session_transcript_limit", 6000)))
+        d_lim = max(500, int(getattr(cfg.context, "session_danmaku_limit", 5000)))
+        sc_lim = max(100, int(getattr(cfg.context, "session_super_chat_limit", 1000)))
+        self.transcript: Deque[TranscriptLine] = deque(maxlen=t_lim)
+        self.danmaku: Deque[DanmakuLine] = deque(maxlen=d_lim)
+        # SuperChats are stored separately so high-volume danmaku never evicts them.
+        self.super_chats: Deque[DanmakuLine] = deque(maxlen=sc_lim)
         self.started_at: float = time.time()
         self.last_transcript_ts: float = 0.0
         self.last_danmaku_ts: float = 0.0
@@ -73,9 +78,11 @@ class RoomContext:
         kind: str = "danmaku",
     ) -> None:
         ts = ts or time.time()
-        self.danmaku.append(
-            DanmakuLine(ts=ts, uname=uname, text=text, uid=uid, kind=kind)
-        )
+        line = DanmakuLine(ts=ts, uname=uname, text=text, uid=uid, kind=kind)
+        if kind == "super_chat":
+            self.super_chats.append(line)
+        else:
+            self.danmaku.append(line)
         self.last_danmaku_ts = max(self.last_danmaku_ts, ts)
 
     # ---------------------------------------------------------- Query
@@ -85,8 +92,16 @@ class RoomContext:
         return sum(1 for item in self.transcript if not item.skipped and item.text)
 
     @property
-    def danmaku_count(self) -> int:
+    def regular_danmaku_count(self) -> int:
         return len(self.danmaku)
+
+    @property
+    def super_chat_count(self) -> int:
+        return len(self.super_chats)
+
+    @property
+    def danmaku_count(self) -> int:
+        return len(self.danmaku) + len(self.super_chats)
 
     def _collect_entries(
         self,
@@ -126,7 +141,7 @@ class RoomContext:
                 }
             )
 
-        for dm in self.danmaku:
+        for dm in (*self.danmaku, *self.super_chats):
             if strict:
                 if dm.ts <= cutoff:
                     continue
@@ -172,7 +187,6 @@ class RoomContext:
         all_entries = self._collect_entries(window_sec=window_sec, since_ts=since_ts, now=now)
         total_matched = len(all_entries)
 
-        # Keep the newest entries within max_danmaku and max_chars budgets.
         kept_rev: List[Dict[str, Any]] = []
         chars = 0
         dm_count = 0
@@ -210,7 +224,8 @@ class RoomContext:
                 "returned": len(picked),
                 "matched": total_matched,
                 "session_transcript": self.transcript_count,
-                "session_danmaku": self.danmaku_count,
+                "session_danmaku": self.regular_danmaku_count,
+                "session_super_chat": self.super_chat_count,
             },
         }
 
@@ -218,7 +233,7 @@ class RoomContext:
         self,
         query: str,
         *,
-        kind: str = "all",  # all | speech | danmaku
+        kind: str = "all",  # all | speech | danmaku | super_chat
         limit: int = 20,
     ) -> List[Dict[str, Any]]:
         """Case-insensitive substring search across the entire buffered session."""
@@ -233,6 +248,8 @@ class RoomContext:
                 continue
             if kind == "danmaku" and entry["kind"] == "speech":
                 continue
+            if kind == "super_chat" and entry["kind"] != "super_chat":
+                continue
             haystack = f"{entry['uname']} {entry['text']}".lower()
             if needle in haystack:
                 hits.append(entry)
@@ -240,15 +257,27 @@ class RoomContext:
 
     # ---------------------------------------------------------- Persistence
 
-    def export_session(self, room_id: int, title: str = "", live_time: str = "") -> dict:
+    def export_session(
+        self,
+        room_id: int,
+        title: str = "",
+        live_time: str = "",
+        *,
+        uname: str = "",
+        alias: str = "",
+        area_name: str = "",
+    ) -> dict:
         now = time.time()
         return {
             "room_id": room_id,
+            "uname": uname,
+            "alias": alias,
             "title": title,
+            "area_name": area_name,
             "live_time": live_time,
             "started_at": self.started_at,
             "ended_at": now,
-            "duration_sec": round(now - self.started_at, 1),
+            "duration_sec": round(max(0.0, now - self.started_at), 1),
             "transcript": [
                 {"ts": l.ts, "text": l.text, "duration": l.duration, "skipped": l.skipped}
                 for l in self.transcript
@@ -257,9 +286,14 @@ class RoomContext:
                 {"ts": l.ts, "uname": l.uname, "text": l.text, "uid": l.uid, "kind": l.kind}
                 for l in self.danmaku
             ],
+            "super_chats": [
+                {"ts": l.ts, "uname": l.uname, "text": l.text, "uid": l.uid, "kind": "super_chat"}
+                for l in self.super_chats
+            ],
             "counts": {
                 "transcript": self.transcript_count,
-                "danmaku": self.danmaku_count,
+                "danmaku": self.regular_danmaku_count,
+                "super_chat": self.super_chat_count,
             },
         }
 
@@ -268,6 +302,7 @@ class RoomContext:
             return False
         transcript = dump.get("transcript") or []
         danmaku = dump.get("danmaku") or []
+        super_chats = dump.get("super_chats") or []
         restored = 0
         for item in transcript:
             try:
@@ -284,13 +319,30 @@ class RoomContext:
                 continue
         for item in danmaku:
             try:
-                self.danmaku.append(
+                kind = str(item.get("kind") or "danmaku")
+                line = DanmakuLine(
+                    ts=float(item["ts"]),
+                    uname=str(item.get("uname") or ""),
+                    text=str(item["text"]),
+                    uid=int(item.get("uid") or 0),
+                    kind=kind,
+                )
+                if kind == "super_chat":
+                    self.super_chats.append(line)
+                else:
+                    self.danmaku.append(line)
+                restored += 1
+            except (KeyError, TypeError, ValueError):
+                continue
+        for item in super_chats:
+            try:
+                self.super_chats.append(
                     DanmakuLine(
                         ts=float(item["ts"]),
                         uname=str(item.get("uname") or ""),
                         text=str(item["text"]),
                         uid=int(item.get("uid") or 0),
-                        kind=str(item.get("kind") or "danmaku"),
+                        kind="super_chat",
                     )
                 )
                 restored += 1
@@ -305,5 +357,7 @@ class RoomContext:
         self.last_transcript_ts = max(
             (l.ts for l in self.transcript if not l.skipped and l.text), default=0.0
         )
-        self.last_danmaku_ts = max((l.ts for l in self.danmaku), default=0.0)
+        self.last_danmaku_ts = max(
+            (l.ts for l in (*self.danmaku, *self.super_chats)), default=0.0
+        )
         return True
