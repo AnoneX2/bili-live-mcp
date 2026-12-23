@@ -25,4 +25,4 @@ jobs:
         run: python -m compileall -q src deploy tests
 
       - name: Run unit & MCP tests
-        run: pytest -v
+        run: python -m pytest -v
