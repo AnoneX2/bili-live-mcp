@@ -1,0 +1,79 @@
+# bili-live-mcp configuration template
+# Copy to config.yaml if you want file-based overrides.
+# Running without config.yaml is also supported (uses defaults + env vars).
+
+app:
+  # Optional rooms to start watching immediately on startup.
+  # Leave empty to manage rooms dynamically via MCP tools (watch_room / unwatch_room).
+  rooms: []
+  # Example:
+  # rooms:
+  #   - room_id: 22637261
+  #     alias: "Demo"
+  #     enabled: true
+  #     asr_mode: "segment"
+  #     enable_periodic_frame: false
+  log_level: "INFO"
+  log_dir: "logs"
+  data_dir: "data"
+  retention_days: 7
+  max_concurrent_rooms: 3
+  # Auto-unwatch rooms not queried for N seconds (0 = never auto-stop)
+  idle_unwatch_sec: 0
+
+bili:
+  cookie_file: "data/cookies.json"
+  http_timeout_sec: 15.0
+
+asr:
+  # segment: VAD-segmented decode (filters pure BGM)
+  # stream:  true streaming decode (lower latency, transcribes singing/BGM)
+  mode: "segment"
+  xasr_model_dir: "data/models/xasr"
+  xasr_chunk_ms: 1920
+  xasr_threads: 2
+  max_workers: 1
+  filter_hallucination: true
+  max_audio_sec: 12.0
+  merge_wait_sec: 1.2
+  merge_gap_max_sec: 2.5
+
+stream:
+  refresh_sec: 1800
+  stall_timeout_sec: 15.0
+  # Keep false on cloud servers to save bandwidth; get_live_frame grabs on demand.
+  enable_periodic_frame: false
+  frame_interval_sec: 45.0
+  frame_ttl_sec: 180.0
+  audio_qn: 80
+  qn: 250
+  image_max_side: 768
+  # Fall back to standard web stream (with ffmpeg -vn) if pure-audio ptype=1 is unavailable.
+  audio_only_fallback: true
+
+vad:
+  sample_rate: 16000
+  min_rms: 210
+  noise_factor: 3.2
+  start_ms: 60
+  silence_ms: 1000
+  min_speech_ms: 900
+  max_speech_ms: 12000
+  pre_roll_ms: 400
+
+context:
+  transcript_window_sec: 0
+  danmaku_window_sec: 0
+  max_danmaku: 80
+  max_chars: 8000
+  history_danmaku: 0
+
+mcp:
+  # streamable-http (recommended for cloud VPS) | stdio (local single-client)
+  transport: "streamable-http"
+  host: "0.0.0.0"
+  port: 8766
+  path: "/mcp"
+  # Prefer setting MCP_AUTH_TOKEN via environment variable rather than committing here.
+  auth_token: ""
+  stateless_http: false

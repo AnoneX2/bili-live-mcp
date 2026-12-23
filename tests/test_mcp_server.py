@@ -1,0 +1,309 @@
+# -*- coding: utf-8 -*-
+"""Tests for RoomManager and MCP HTTP Server (Bearer auth, /healthz, and MCP tools)."""
+
+from __future__ import annotations
+
+import json
+import time
+from typing import Optional
+
+import httpx
+import pytest
+
+from src.bili.api import RoomInfo
+from src.config import Config
+from src.core.context import RoomContext
+from src.core.manager import RoomManager
+from src.live.video import Frame
+from src.mcp_server import build_http_app, create_mcp_server
+
+
+class _FakeASR:
+    def __init__(self):
+        self._model = object()
+
+    def check_assets(self):
+        return []
+
+    async def load(self):
+        return None
+
+    async def warmup(self):
+        return None
+
+    def close(self):
+        return None
+
+
+class _FakeObserver:
+    def __init__(self, cfg: Config, room_id: int, input_room_id: int, alias: str = ""):
+        self.room_id = room_id
+        self.input_room_id = input_room_id
+        self.alias = alias
+        self.state = "live"
+        self.title = f"Live Room {room_id}"
+        self.uname = f"Streamer_{room_id}"
+        self.area_name = "游戏"
+        self.online = 1234
+        self.last_access_ts = time.time()
+        self.ctx = RoomContext(cfg)
+        self.ctx.add_transcript("大家好，测试语音识别", ts=5000.0)
+        self.ctx.add_danmaku("观众1", "666", ts=5005.0, uid=99)
+        self.stopped = False
+
+    @property
+    def is_live(self) -> bool:
+        return self.state == "live"
+
+    def touch(self) -> None:
+        self.last_access_ts = time.time()
+
+    def start(self) -> None:
+        pass
+
+    async def wait_initial_state(self, timeout: float = 3.0) -> None:
+        pass
+
+    async def stop(self) -> None:
+        self.stopped = True
+        self.state = "stopped"
+
+    def status(self):
+        return {
+            "room_id": self.room_id,
+            "input_room_id": self.input_room_id,
+            "alias": self.alias,
+            "state": self.state,
+            "is_live": self.is_live,
+            "title": self.title,
+            "uname": self.uname,
+            "area_name": self.area_name,
+            "online": self.online,
+            "transcript_count": self.ctx.transcript_count,
+            "danmaku_count": self.ctx.danmaku_count,
+        }
+
+    def get_snapshot(self, **kwargs):
+        self.touch()
+        tl = self.ctx.query_timeline(**kwargs)
+        return {
+            "room": {
+                "room_id": self.room_id,
+                "alias": self.alias,
+                "state": self.state,
+                "is_live": self.is_live,
+                "title": self.title,
+                "uname": self.uname,
+                "area_name": self.area_name,
+                "online": self.online,
+                "live_time": "2026-12-23 20:00:00",
+                "clock": "2026-12-23 21:00:00",
+            },
+            **tl,
+        }
+
+    async def grab_frame(self, *, fresh: bool = False, timeout: float = 25.0) -> Optional[Frame]:
+        self.touch()
+        return Frame(jpeg=b"\xff\xd8\xff\xe0FAKEJPEG\xff\xd9", ts=5010.0, width=640, height=360)
+
+    def search_history(self, query: str, *, kind: str = "all", limit: int = 20):
+        self.touch()
+        return self.ctx.search(query, kind=kind, limit=limit)
+
+
+class _StubBiliAPI:
+    def __init__(self):
+        self.uid = 0
+        self.uname = ""
+
+    async def room_init(self, room_id_or_short: int) -> RoomInfo:
+        # Map short id 777 -> canonical 777000
+        canonical = 777000 if room_id_or_short == 777 else room_id_or_short
+        return RoomInfo(room_id=canonical, uid=100, live_status=1)
+
+    async def room_info(self, room_id: int) -> RoomInfo:
+        return RoomInfo(
+            room_id=room_id,
+            uid=100,
+            live_status=1,
+            title=f"Live Room {room_id}",
+            uname=f"Streamer_{room_id}",
+            online=1234,
+            area_name="游戏",
+            live_time="2026-12-23 20:00:00",
+        )
+
+
+class _StubSession:
+    async def close(self):
+        pass
+
+
+def _make_stub_manager(tmp_path, *, max_rooms: int = 2, token: str = ""):
+    cfg = Config()
+    cfg.app.data_dir = str(tmp_path / "data")
+    cfg.app.log_dir = str(tmp_path / "logs")
+    cfg.app.max_concurrent_rooms = max_rooms
+    cfg.mcp.auth_token = token
+    mgr = RoomManager(cfg, asr=_FakeASR())
+    mgr._api = _StubBiliAPI()
+    mgr._session = _StubSession()  # type: ignore[assignment]
+    mgr._started = True
+    return cfg, mgr
+
+
+@pytest.mark.asyncio
+async def test_manager_watch_alias_limit_and_unwatch(tmp_path, monkeypatch):
+    cfg, mgr = _make_stub_manager(tmp_path, max_rooms=1)
+
+    def _fake_obs_ctor(c, spec, *, api, session, asr):
+        return _FakeObserver(c, spec.room_id, spec.room_id, alias=spec.alias)
+
+    monkeypatch.setattr("src.core.manager.RoomObserver", _fake_obs_ctor)
+
+    res1 = await mgr.watch_room(777, alias="Test")
+    assert res1["already_watching"] is False
+    assert res1["room"]["room_id"] == 777000
+
+    # Calling with short id OR canonical id is idempotent
+    res_dup = await mgr.watch_room(777000)
+    assert res_dup["already_watching"] is True
+
+    # Max concurrent rooms guardrail
+    with pytest.raises(RuntimeError, match="最大并发监听房间数上限"):
+        await mgr.watch_room(888)
+
+    # Snapshot & search work via short room ID alias
+    snap = mgr.get_snapshot(777, window_sec=0.0)
+    assert snap["room"]["room_id"] == 777000
+    assert "测试语音识别" in snap["timeline_text"]
+
+    hits = mgr.search_history(777, "测试")
+    assert hits["count"] == 1
+
+    # Frame grab works
+    frame, meta = await mgr.get_frame(777, fresh=True)
+    assert frame is not None
+    assert meta["width"] == 640
+
+    # Unwatch frees slot
+    stopped = await mgr.unwatch_room(777)
+    assert stopped["stopped"] is True
+    assert mgr.list_rooms() == []
+
+
+def _blocks(result):
+    """FastMCP.call_tool returns either (blocks, structured) or blocks directly."""
+    if isinstance(result, tuple):
+        return result[0]
+    return result
+
+
+@pytest.mark.asyncio
+async def test_mcp_tools_direct_invocation(tmp_path, monkeypatch):
+    cfg, mgr = _make_stub_manager(tmp_path, max_rooms=2)
+    monkeypatch.setattr(
+        "src.core.manager.RoomObserver",
+        lambda c, spec, *, api, session, asr: _FakeObserver(c, spec.room_id, spec.room_id, alias=spec.alias),
+    )
+
+    mcp = create_mcp_server(mgr, cfg)
+    tools = await mcp.list_tools()
+    names = {t.name for t in tools}
+    assert {
+        "get_room_info",
+        "watch_room",
+        "unwatch_room",
+        "list_watched_rooms",
+        "get_live_snapshot",
+        "get_live_frame",
+        "search_live_history",
+    } <= names
+
+    # Call watch_room
+    watch_blocks = _blocks(await mcp.call_tool("watch_room", {"room_id": 777, "alias": "Demo"}))
+    watch_payload = json.loads(watch_blocks[0].text)
+    assert watch_payload["room"]["room_id"] == 777000
+
+    # Call get_live_snapshot (default include_frame=False -> text only)
+    snap_blocks = _blocks(await mcp.call_tool("get_live_snapshot", {"room_id": 777, "window_sec": 0}))
+    assert len(snap_blocks) == 1
+    assert snap_blocks[0].type == "text"
+    snap_payload = json.loads(snap_blocks[0].text)
+    assert "测试语音识别" in snap_payload["timeline_text"]
+
+    # Call get_live_snapshot with include_frame=True -> text + image
+    snap_img = _blocks(
+        await mcp.call_tool(
+            "get_live_snapshot", {"room_id": 777, "window_sec": 0, "include_frame": True}
+        )
+    )
+    assert len(snap_img) == 2
+    assert snap_img[0].type == "text"
+    assert snap_img[1].type == "image"
+    assert snap_img[1].mimeType == "image/jpeg"
+
+    # Call get_live_frame with return_format="file"
+    frame_file = _blocks(
+        await mcp.call_tool("get_live_frame", {"room_id": 777, "return_format": "file"})
+    )
+    file_meta = json.loads(frame_file[0].text)
+    assert file_meta["file_path"].endswith("777000-latest.jpg")
+
+    # Call get_live_frame with return_format="base64"
+    frame_b64 = _blocks(
+        await mcp.call_tool("get_live_frame", {"room_id": 777, "return_format": "base64"})
+    )
+    b64_meta = json.loads(frame_b64[0].text)
+    assert "jpeg_base64" in b64_meta
+
+
+@pytest.mark.asyncio
+async def test_http_bearer_auth_and_healthz(tmp_path):
+    cfg, mgr = _make_stub_manager(tmp_path, token="top-secret-token")
+    app = build_http_app(mgr, cfg, warmup_asr=False)
+
+    # Enter Starlette lifespan so StreamableHTTPSessionManager is running
+    async with app._app.router.lifespan_context(app._app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            # /healthz is exempt from Bearer auth
+            r_health = await client.get("/healthz")
+            assert r_health.status_code == 200
+            body = r_health.json()
+            assert body["service"] == "bili-live-mcp"
+            assert body["status"] == "ok"
+
+            # /mcp without token -> 401
+            r_unauth = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"})
+            assert r_unauth.status_code == 401
+
+            # /mcp with wrong token -> 401
+            r_wrong = await client.post(
+                "/mcp",
+                headers={"Authorization": "Bearer wrong"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            )
+            assert r_wrong.status_code == 401
+
+            # /mcp with valid Bearer token -> MCP initialize succeeds!
+            r_init = await client.post(
+                "/mcp",
+                headers={
+                    "Authorization": "Bearer top-secret-token",
+                    "Accept": "application/json, text/event-stream",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "pytest-client", "version": "0.1"},
+                    },
+                },
+            )
+            assert r_init.status_code == 200
+            assert "bili-live-mcp" in r_init.text

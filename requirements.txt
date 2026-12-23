@@ -1,0 +1,15 @@
+# bili-live-mcp dependencies (Python >= 3.10)
+aiohttp>=3.10,<4
+pure-protobuf>=3.1.5,<4.0.0
+PyYAML>=6.0
+brotli>=1.1
+numpy>=1.26
+# X-ASR ONNX runtime (CPU-only, no torch required)
+sherpa-onnx==1.13.8
+# Traditional -> Simplified Chinese normalization
+zhconv>=1.4
+# Frame downscaling & optional QR code login
+Pillow>=10.0
+qrcode>=7.4
+# Official Model Context Protocol Python SDK (includes Starlette & Uvicorn)
+mcp>=1.9.0,<2.0.0

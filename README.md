@@ -1,0 +1,140 @@
+# bili-live-mcp
+
+Read-only **Model Context Protocol (MCP)** server that gives AI agents (Pi, DeepSeek Harness, Claude, Cursor, custom agents) real-time perception of Bilibili live streams:
+
+- **Audio -> Text (Local CPU X-ASR)**: pulls pure-audio FLV streams via `ffmpeg`, decodes Chinese/English speech locally with `sherpa-onnx` + X-ASR (`segment` VAD mode or low-latency `stream` mode) — no GPU and no paid ASR API required.
+- **Live Danmaku & SuperChat**: WBI-signed Bilibili WebSocket (`blivedm` + anti-`-352` patch), merged chronologically with speech transcripts.
+- **On-Demand Video Frames**: captures downscaled JPEG frames only when requested (or optionally on an interval) to minimize cloud bandwidth.
+- **Cloud-Ready Daemon**: runs 24/7 over **Streamable HTTP** with Bearer token authentication and `/healthz` health checks, plus local **stdio** support.
+
+> Extracted from [AnoneX2/bilibot-live](https://github.com/AnoneX2/bilibot-live) with all LLM/prompt/danmaku-sending/web-panel components stripped out.
+
+---
+
+## MCP Tools
+
+| Tool | Purpose |
+|---|---|
+| `get_room_info(room_id)` | Lightweight metadata lookup (online status, title, streamer, area, viewer count) without starting streams. |
+| `watch_room(room_id, alias="", asr_mode="", enable_periodic_frame=None)` | Start background audio ASR + danmaku collection for a room. Automatically restores context on same-session reconnect. |
+| `unwatch_room(room_id)` | Stop watching a room, cleanly close `ffmpeg`/WS, save session archive, and free a slot. |
+| `list_watched_rooms()` | List all watched rooms, live state, stream health, and buffered counts. |
+| `get_live_snapshot(room_id, window_sec=300, since_ts=0, max_danmaku=50, max_chars=6000, include_frame=False, fresh_frame=False)` | Fetch merged chronological `[主播]` + `[弹幕]`/`[SC]` timeline + `latest_ts` cursor for incremental polling. Defaults `include_frame=False` for text-only agents. |
+| `get_live_frame(room_id, fresh=True, return_format="image")` | Capture a JPEG frame (works on both watched and unwatched live rooms). `return_format`: `image` (MCP `ImageContent`), `file` (saved path), or `base64` (JSON). |
+| `search_live_history(room_id, query, kind="all", limit=20)` | Case-insensitive search across the entire buffered live session (up to 4,000 speech lines + 1,500 danmaku). |
+
+**Resources**:
+- `bili://rooms` — JSON status of watched rooms
+- `bili://room/{room_id}/timeline` — rendered timeline text for a watched room
+
+---
+
+## Quick Start: Overseas Cloud Server (Docker)
+
+### Requirements
+- Long-running Linux container (`linux/amd64` recommended, `python:3.12-slim` glibc base — do **not** use Alpine or Serverless/FaaS).
+- **RAM**: minimum 1.5 GB, recommended **2 GB+** (X-ASR ONNX + runtime uses ~700 MB–1.1 GB).
+- **CPU**: 1–2 vCPU (no GPU required).
+- **Disk**: 2 GB+ persistent volume for `/app/data` (stores ~587 MB X-ASR model, `cookies.json`, and session archives).
+
+### Deploy with Docker Compose
+
+```bash
+cp .env.example .env
+# Edit .env and set a strong random MCP_AUTH_TOKEN (e.g. `openssl rand -hex 32`)
+
+docker compose up -d --build
+docker compose logs -f
+```
+
+On first boot, `container_entrypoint.py` automatically downloads and SHA-256 verifies `chunk-1920ms-model` (~587 MiB) from **Hugging Face** (set `XASR_DOWNLOAD_SOURCE=modelscope` if deploying in mainland China).
+
+Verify health:
+```bash
+curl http://127.0.0.1:8766/healthz
+```
+
+> Put Caddy / Nginx / Cloudflare Tunnel in front of port `8766` for HTTPS, or connect over Tailscale / WireGuard. Never expose an unauthenticated port to the public internet.
+
+### Optional: Bilibili Login Cookie (Recommended for Overseas Servers)
+Anonymous viewing works, but Bilibili masks danmaku usernames and applies stricter `-352` risk checks on datacenter IPs. To add a login cookie:
+1. Run `python -m src.app login` on your local machine to scan the QR code and generate `data/cookies.json`.
+2. Copy `data/cookies.json` into the server's `./data/cookies.json` (`chmod 600`).
+3. Restart the container (`docker compose restart`).
+
+---
+
+## Connecting Agents (Pi / DeepSeek Harness / MCP Clients)
+
+### Streamable HTTP (Recommended for Cloud Server)
+
+Endpoint: `https://your-domain.example/mcp`  
+Header: `Authorization: Bearer <MCP_AUTH_TOKEN>`
+
+Example MCP client config:
+```json
+{
+  "mcpServers": {
+    "bili-live": {
+      "url": "https://your-domain.example/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_MCP_AUTH_TOKEN"
+      }
+    }
+  }
+}
+```
+
+If your harness only supports `stdio` MCP servers, bridge to your cloud instance with `mcp-remote`:
+```json
+{
+  "mcpServers": {
+    "bili-live": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "mcp-remote",
+        "https://your-domain.example/mcp",
+        "--header",
+        "Authorization: Bearer YOUR_MCP_AUTH_TOKEN"
+      ]
+    }
+  }
+}
+```
+
+### Local Stdio Mode
+
+```bash
+python -m venv .venv
+# Activate venv, install requirements.txt, download X-ASR model (see MODELS.md)
+python -m src.app check
+python -m src.app serve --transport stdio
+```
+
+> All console logs go strictly to `stderr` so `stdout` JSON-RPC framing is never corrupted.
+
+---
+
+## Configuration & Environment Variables
+
+Works out of the box without `config.yaml` (copy `config.example.yaml` to `config.yaml` for file-based configuration). Key environment variables:
+
+| Variable | Default | Description |
+|---|---|---|
+| `MCP_AUTH_TOKEN` | *(empty)* | Bearer token required for `/mcp` requests |
+| `PORT` / `BILI_MCP_PORT` | `8766` | HTTP listen port |
+| `BILI_MCP_HOST` | `0.0.0.0` | Bind address |
+| `BILI_MCP_TRANSPORT` | `streamable-http` | `streamable-http` or `stdio` |
+| `BILI_MCP_ROOMS` | *(empty)* | Comma-separated room IDs to pre-watch on boot |
+| `BILI_MCP_MAX_ROOMS` | `3` | Max concurrent watched rooms |
+| `BILI_MCP_IDLE_UNWATCH_SEC` | `0` | Auto-stop rooms idle for N seconds (`0` = disabled) |
+| `ASR_MODE` | `segment` | `segment` (VAD) or `stream` (low latency) |
+| `XASR_THREADS` | `2` | ONNX Runtime CPU threads |
+| `XASR_DOWNLOAD_SOURCE` | `huggingface` | `huggingface` (overseas) or `modelscope` (China) |
+
+---
+
+## License
+
+MIT License — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
