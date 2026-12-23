@@ -184,6 +184,16 @@ class RoomContext:
         now: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Return merged speech + danmaku timeline with incremental cursor & budget trimming."""
+        if max_chars <= 0:
+            raise ValueError("max_chars must be >= 1")
+        if max_danmaku < 0:
+            raise ValueError("max_danmaku must be >= 0")
+        if window_sec < 0:
+            raise ValueError("window_sec must be >= 0")
+
+        max_chars = min(int(max_chars), 50000)
+        max_danmaku = min(int(max_danmaku), 500)
+
         all_entries = self._collect_entries(window_sec=window_sec, since_ts=since_ts, now=now)
         total_matched = len(all_entries)
 
@@ -192,11 +202,11 @@ class RoomContext:
         dm_count = 0
         for entry in reversed(all_entries):
             is_dm = entry["kind"] in ("danmaku", "super_chat")
-            if is_dm and max_danmaku >= 0 and dm_count >= max_danmaku:
+            if is_dm and dm_count >= max_danmaku:
                 continue
             rendered_line = self.format_entry(entry)
             line_cost = len(rendered_line) + 1
-            if max_chars > 0 and kept_rev and chars + line_cost > max_chars:
+            if kept_rev and chars + line_cost > max_chars:
                 break
             kept_rev.append(entry)
             chars += line_cost
@@ -240,13 +250,17 @@ class RoomContext:
         needle = (query or "").strip().lower()
         if not needle:
             return []
-        limit = max(1, min(int(limit), 200))
+        if kind not in {"all", "speech", "danmaku", "super_chat"}:
+            raise ValueError(f"invalid kind: {kind} (expected all|speech|danmaku|super_chat)")
+        if limit < 1:
+            raise ValueError("limit must be >= 1")
+        limit = min(int(limit), 100)
         all_entries = self._collect_entries(window_sec=0.0)
         hits: List[Dict[str, Any]] = []
         for entry in all_entries:
             if kind == "speech" and entry["kind"] != "speech":
                 continue
-            if kind == "danmaku" and entry["kind"] == "speech":
+            if kind == "danmaku" and entry["kind"] != "danmaku":
                 continue
             if kind == "super_chat" and entry["kind"] != "super_chat":
                 continue

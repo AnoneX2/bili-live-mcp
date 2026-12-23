@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import tempfile
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
@@ -38,13 +40,35 @@ def load_cookies(path: Path) -> Dict[str, str]:
 
 def save_cookies(path: Path, cookies: Dict[str, str]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(cookies, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    tmp_path: Optional[Path] = None
     try:
-        path.chmod(0o600)
-    except OSError:
-        pass
+        # mkstemp atomically creates the temp file with 0600 permissions on POSIX before writing secrets.
+        fd, raw_tmp = tempfile.mkstemp(
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+        )
+        tmp_path = Path(raw_tmp)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(cookies, ensure_ascii=False, indent=2))
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp_path, path)
+        tmp_path = None
+        try:
+            path.chmod(0o600)
+        except OSError:
+            pass
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def has_login_cookies(cookies: Dict[str, str]) -> bool:

@@ -223,10 +223,15 @@ class SessionStore:
         limit: int = 20,
         now: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
+        if days < 0:
+            raise ValueError("days must be >= 0")
+        if limit < 1:
+            raise ValueError("limit must be >= 1")
+        days = min(int(days), 3650)
         now = now if now is not None else time.time()
-        cutoff = (now - days * 86400.0) if days and days > 0 else 0.0
+        cutoff = (now - days * 86400.0) if days > 0 else 0.0
         needle = (query or "").strip().lower()
-        limit = max(1, min(int(limit), 100))
+        limit = min(int(limit), 100)
 
         results: List[Dict[str, Any]] = []
         for file in self._iter_session_files(room_id=room_id):
@@ -270,6 +275,22 @@ class SessionStore:
         max_chars: int = 8000,
         max_danmaku: int = 80,
     ) -> Dict[str, Any]:
+        if start_min < 0:
+            raise ValueError("start_min must be >= 0")
+        if duration_min < 0:
+            raise ValueError("duration_min must be >= 0")
+        if after_ts < 0:
+            raise ValueError("after_ts must be >= 0")
+        if max_chars < 1:
+            raise ValueError("max_chars must be >= 1")
+        if max_danmaku < 0:
+            raise ValueError("max_danmaku must be >= 0")
+
+        start_min = min(float(start_min), 1440.0)
+        duration_min = min(float(duration_min), 1440.0)
+        max_chars = min(int(max_chars), 50000)
+        max_danmaku = min(int(max_danmaku), 500)
+
         path = self._resolve_path(session_id)
         dump = self._load_file(path)
         if dump is None:
@@ -284,8 +305,6 @@ class SessionStore:
         )
         base_ts = _session_base_ts(dump, entries)
 
-        start_min = max(0.0, float(start_min))
-        duration_min = float(duration_min)
         win_start = base_ts + start_min * 60.0 if base_ts > 0 else 0.0
         win_end = (win_start + duration_min * 60.0) if (base_ts > 0 and duration_min > 0) else 0.0
 
@@ -311,7 +330,7 @@ class SessionStore:
 
         for entry in in_window:
             is_dm = entry["kind"] == "danmaku"
-            if is_dm and max_danmaku >= 0 and dm_count >= max_danmaku:
+            if is_dm and dm_count >= max_danmaku:
                 continue
             offset_min = max(0.0, (entry["ts"] - base_ts) / 60.0) if base_ts > 0 else 0.0
             tag_offset = f"+{int(offset_min)}m"
@@ -323,7 +342,7 @@ class SessionStore:
                 line = f"- [{entry['time']} {tag_offset}][弹幕] {entry['uname']}: {entry['text']}"
 
             cost = len(line) + 1
-            if max_chars > 0 and picked and chars + cost > max_chars:
+            if picked and chars + cost > max_chars:
                 truncated = True
                 first_dropped_ts = entry["ts"]
                 break
@@ -380,15 +399,21 @@ class SessionStore:
         limit: int = 30,
         now: Optional[float] = None,
     ) -> Dict[str, Any]:
+        if kind not in {"all", "speech", "danmaku", "super_chat"}:
+            raise ValueError(f"invalid kind: {kind} (expected all|speech|danmaku|super_chat)")
+        if days < 0:
+            raise ValueError("days must be >= 0")
+        if limit < 1:
+            raise ValueError("limit must be >= 1")
+
         needle = (query or "").strip().lower()
         if not needle:
             return {"query": query, "kind": kind, "count": 0, "hits": []}
-        if kind not in {"all", "speech", "danmaku", "super_chat"}:
-            raise ValueError(f"invalid kind: {kind} (expected all|speech|danmaku|super_chat)")
 
+        days = min(int(days), 3650)
         now = now if now is not None else time.time()
-        cutoff = (now - days * 86400.0) if days and days > 0 else 0.0
-        limit = max(1, min(int(limit), 100))
+        cutoff = (now - days * 86400.0) if days > 0 else 0.0
+        limit = min(int(limit), 100)
 
         if session_id:
             files = [self._resolve_path(session_id)]
@@ -397,7 +422,7 @@ class SessionStore:
 
         include_speech = kind in {"all", "speech"}
         include_danmaku = kind in {"all", "danmaku"}
-        include_sc = kind in {"all", "danmaku", "super_chat"}
+        include_sc = kind in {"all", "super_chat"}
 
         hits: List[Dict[str, Any]] = []
         searched_sessions = 0

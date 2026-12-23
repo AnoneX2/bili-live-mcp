@@ -24,6 +24,22 @@ from .sessions import SessionStore
 logger = get_logger("core.manager")
 
 
+class RoomLimitError(RuntimeError):
+    """Raised when max_concurrent_rooms limit is reached."""
+
+    def __init__(self, limit: int, active_rooms: List[int]):
+        self.limit = limit
+        self.active_rooms = active_rooms
+        super().__init__(
+            f"已达到最大并发监听房间数上限 ({limit})，当前正在监听: {active_rooms}。"
+            "请先调用 unwatch_room 释放一个房间后再试。"
+        )
+
+
+class ASRUnavailableError(RuntimeError):
+    """Raised when local X-ASR model assets are missing or unreadable."""
+
+
 class RoomManager:
     """Owns shared runtime resources and manages dynamically watched live rooms."""
 
@@ -212,14 +228,12 @@ class RoomManager:
             limit = self._cfg.app.max_concurrent_rooms
             if len(self._observers) >= limit:
                 active_ids = sorted(self._observers.keys())
-                raise RuntimeError(
-                    f"已达到最大并发监听房间数上限 ({limit})，当前正在监听: {active_ids}。"
-                    "请先调用 unwatch_room 释放一个房间后再试。"
-                )
+                raise RoomLimitError(limit, active_ids)
 
             problems = self._asr.check_assets()
             if problems:
-                raise RuntimeError("X-ASR 模型不可用: " + "; ".join(problems))
+                logger.error("X-ASR 模型不可用: %s", "; ".join(problems))
+                raise ASRUnavailableError("X-ASR model assets are not ready on the server")
 
             spec = RoomSpec(
                 room_id=canonical,

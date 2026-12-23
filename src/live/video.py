@@ -89,6 +89,8 @@ class FrameGrabber:
             "pipe:1",
         ]
         proc = None
+        stdout = b""
+        stderr = b""
         try:
             proc = await asyncio.create_subprocess_exec(
                 *args,
@@ -102,19 +104,17 @@ class FrameGrabber:
                 "room=%s 抓帧超时(%gs)，请求流主机=%s；标记该地址并在下次抓帧时轮换",
                 self._room_id, timeout, host,
             )
-            if proc is not None and proc.returncode is None:
-                proc.kill()
-                try:
-                    await proc.wait()
-                except Exception:  # noqa: BLE001
-                    pass
             self._mark_dead_url(url)
             self.failures += 1
             return None
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:  # noqa: BLE001
             logger.warning("room=%s 抓帧异常: %s", self._room_id, exc)
             self.failures += 1
             return None
+        finally:
+            await self._cleanup_proc(proc)
 
         if not stdout:
             self.failures += 1
@@ -132,6 +132,28 @@ class FrameGrabber:
         self.successes += 1
         logger.debug("room=%s 抓帧成功 %sx%s %d bytes", self._room_id, width, height, len(jpeg))
         return frame
+
+    @staticmethod
+    async def _cleanup_proc(proc: Optional[asyncio.subprocess.Process]) -> None:
+        if proc is None or proc.returncode is not None:
+            return
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            return
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+            return
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            pass
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            return
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _mark_dead_url(self, url: str) -> None:
         if self._on_dead_url is None:

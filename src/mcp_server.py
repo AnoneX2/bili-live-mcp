@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""MCP server exposing Bilibili live stream perception (ASR + danmaku + frames)."""
+"""MCP server exposing Bilibili live stream perception (ASR + danmaku + frames + history)."""
 
 from __future__ import annotations
 
@@ -7,9 +7,10 @@ import asyncio
 import base64
 import hmac
 import json
+import math
 import time
 from contextlib import asynccontextmanager
-from typing import Any, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
@@ -20,12 +21,22 @@ from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import __version__
-from .config import Config
-from .core.manager import RoomManager
+from .bili.api import BiliAPIError
+from .config import Config, is_loopback_host
+from .core.manager import ASRUnavailableError, RoomLimitError, RoomManager
 from .util.log import get_logger
 from .util.timezone import format_timestamp
 
 logger = get_logger("mcp")
+
+# Strict parameter ceilings at the MCP boundary (F-06)
+MAX_CHARS_CEILING = 50_000
+MAX_DANMAKU_CEILING = 500
+MAX_LIMIT_CEILING = 100
+MAX_WINDOW_SEC = 86_400.0
+MAX_DURATION_MIN = 1_440.0
+MAX_START_MIN = 1_440.0
+MAX_DAYS = 3_650
 
 SERVER_INSTRUCTIONS = (
     "Read-only Bilibili live stream perception server. "
@@ -41,6 +52,168 @@ SERVER_INSTRUCTIONS = (
 
 def _json_text(payload: Any) -> str:
     return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+# ---------------------------------------------------------------- Parameter Validation (F-06)
+
+
+def _check_finite(name: str, value: float) -> float:
+    val = float(value)
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be a finite number")
+    return val
+
+
+def _validate_room_id(room_id: int, *, required: bool = True) -> int:
+    rid = int(room_id)
+    if required and rid <= 0:
+        raise ValueError("room_id must be a positive integer")
+    if not required and rid < 0:
+        raise ValueError("room_id must be >= 0")
+    return rid
+
+
+def _validate_bounded_int(name: str, value: int, *, min_val: int, max_val: int) -> int:
+    ival = int(value)
+    if ival < min_val:
+        raise ValueError(f"{name} must be >= {min_val}")
+    return min(ival, max_val)
+
+
+def _validate_bounded_float(name: str, value: float, *, min_val: float, max_val: float) -> float:
+    fval = _check_finite(name, value)
+    if fval < min_val:
+        raise ValueError(f"{name} must be >= {min_val}")
+    return min(fval, max_val)
+
+
+def _validate_non_negative_ts(name: str, value: float) -> float:
+    fval = _check_finite(name, value)
+    if fval < 0:
+        raise ValueError(f"{name} must be >= 0")
+    return fval
+
+
+# ---------------------------------------------------------------- Sanitized Error Boundary (F-03)
+
+
+def _error_payload(tool_name: str, exc: Exception, **context: Any) -> Dict[str, Any]:
+    """Convert exceptions into stable, sanitized client error dicts without leaking internals."""
+    base: Dict[str, Any] = {k: v for k, v in context.items() if v is not None}
+
+    if isinstance(exc, ValueError):
+        return {**base, "error_code": "invalid_argument", "error": str(exc)}
+    if isinstance(exc, KeyError):
+        rid = context.get("room_id")
+        msg = (
+            f"room {rid} is not being watched. Call watch_room({rid}) first."
+            if rid is not None
+            else "requested room is not being watched"
+        )
+        return {**base, "error_code": "room_not_watched", "error": msg}
+    if isinstance(exc, FileNotFoundError):
+        return {**base, "error_code": "not_found", "error": "requested resource was not found"}
+    if isinstance(exc, RoomLimitError):
+        return {
+            **base,
+            "error_code": "room_limit_reached",
+            "error": f"max concurrent watched rooms limit ({exc.limit}) reached; call unwatch_room first",
+            "max_concurrent_rooms": exc.limit,
+            "active_rooms": exc.active_rooms,
+        }
+    if isinstance(exc, ASRUnavailableError):
+        return {
+            **base,
+            "error_code": "asr_unavailable",
+            "error": "speech recognition model is not ready on the server",
+        }
+    if isinstance(exc, BiliAPIError):
+        logger.warning("MCP tool %s upstream Bilibili API error: %s", tool_name, exc)
+        return {
+            **base,
+            "error_code": "upstream_api_error",
+            "upstream_code": exc.code,
+            "error": "bilibili upstream API request failed",
+        }
+
+    logger.exception("MCP tool %s unexpected error", tool_name)
+    return {**base, "error_code": "internal_error", "error": "internal server error"}
+
+
+# ---------------------------------------------------------------- Security Guards (F-01 / F-02)
+
+
+def _expand_allowed_hosts(raw_hosts: Sequence[str]) -> List[str]:
+    out: List[str] = []
+    seen: set[str] = set()
+    for item in raw_hosts:
+        h = (item or "").strip()
+        if not h:
+            continue
+        candidates = [h]
+        # Allow both bare host (e.g. "bili.example.com") and explicit port ("bili.example.com:*")
+        if ":" not in h:
+            candidates.append(f"{h}:*")
+        for c in candidates:
+            if c not in seen:
+                seen.add(c)
+                out.append(c)
+    return out
+
+
+def _derive_allowed_origins(allowed_hosts: Sequence[str], explicit_origins: Sequence[str]) -> List[str]:
+    if explicit_origins:
+        return [o.strip() for o in explicit_origins if (o or "").strip()]
+    origins: List[str] = []
+    seen: set[str] = set()
+    for h in allowed_hosts:
+        for scheme in ("http", "https"):
+            origin = f"{scheme}://{h}"
+            if origin not in seen:
+                seen.add(origin)
+                origins.append(origin)
+    return origins
+
+
+def build_transport_security(cfg: Config) -> TransportSecuritySettings:
+    """Build DNS rebinding / Host header protection settings (F-02).
+
+    - Explicit `mcp.allowed_hosts`: enable strict Host/Origin protection with configured allowlist.
+    - Loopback bind (`127.0.0.1` / `localhost` / `::1`): enable strict loopback Host/Origin protection.
+    - Non-loopback bind without `allowed_hosts`: Bearer auth is already enforced (F-01); allow
+      reverse-proxy Host headers while advising `BILI_MCP_ALLOWED_HOSTS` for extra hardening.
+    """
+    if cfg.mcp.allowed_hosts:
+        hosts = _expand_allowed_hosts(cfg.mcp.allowed_hosts)
+        origins = _derive_allowed_origins(hosts, cfg.mcp.allowed_origins)
+        return TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=hosts,
+            allowed_origins=origins,
+        )
+
+    if is_loopback_host(cfg.mcp.host):
+        loopback_hosts = [
+            "127.0.0.1",
+            "127.0.0.1:*",
+            "localhost",
+            "localhost:*",
+            "[::1]",
+            "[::1]:*",
+        ]
+        loopback_origins = [f"http://{h}" for h in loopback_hosts]
+        return TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=loopback_hosts,
+            allowed_origins=loopback_origins,
+        )
+
+    logger.info(
+        "Non-loopback bind (%s) without BILI_MCP_ALLOWED_HOSTS: Host allowlist disabled for reverse-proxy compatibility; "
+        "set BILI_MCP_ALLOWED_HOSTS=your.domain.com for strict Host/Origin enforcement.",
+        cfg.mcp.host,
+    )
+    return TransportSecuritySettings(enable_dns_rebinding_protection=False)
 
 
 class BearerAuthMiddleware:
@@ -69,7 +242,7 @@ class BearerAuthMiddleware:
 
         if not auth_header or not hmac.compare_digest(auth_header, self._expected):
             resp = JSONResponse(
-                {"error": "unauthorized", "detail": "Missing or invalid Bearer token"},
+                {"error_code": "unauthorized", "error": "Missing or invalid Bearer token"},
                 status_code=401,
                 headers={"WWW-Authenticate": "Bearer"},
             )
@@ -81,9 +254,7 @@ class BearerAuthMiddleware:
 
 def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
     """Create and configure the FastMCP instance bound to a shared RoomManager."""
-    # Behind cloud reverse proxies (Nginx/Caddy/Cloudflare Tunnel/Fly.io), Host headers
-    # carry the public domain rather than 127.0.0.1; allow proxy hosts cleanly.
-    transport_security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
+    transport_security = build_transport_security(cfg)
 
     mcp = FastMCP(
         name="bili-live-mcp",
@@ -107,7 +278,7 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
             }
         )
 
-    # ---------------------------------------------------------------- Tools
+    # ---------------------------------------------------------------- Live Tools
 
     @mcp.tool(
         name="get_room_info",
@@ -119,10 +290,11 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
     )
     async def get_room_info(room_id: int) -> str:
         try:
-            info = await manager.get_room_info(room_id)
+            rid = _validate_room_id(room_id, required=True)
+            info = await manager.get_room_info(rid)
             return _json_text(info)
         except Exception as exc:  # noqa: BLE001
-            return _json_text({"error": str(exc), "room_id": room_id})
+            return _json_text(_error_payload("get_room_info", exc, room_id=room_id))
 
     @mcp.tool(
         name="watch_room",
@@ -140,16 +312,18 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
         enable_periodic_frame: Optional[bool] = None,
     ) -> str:
         try:
-            mode = asr_mode.strip() or None
+            rid = _validate_room_id(room_id, required=True)
+            clean_alias = (alias or "").strip()[:64]
+            mode = (asr_mode or "").strip() or None
             result = await manager.watch_room(
-                room_id,
-                alias=alias,
+                rid,
+                alias=clean_alias,
                 asr_mode=mode,
                 enable_periodic_frame=enable_periodic_frame,
             )
             return _json_text(result)
         except Exception as exc:  # noqa: BLE001
-            return _json_text({"error": str(exc), "room_id": room_id})
+            return _json_text(_error_payload("watch_room", exc, room_id=room_id))
 
     @mcp.tool(
         name="unwatch_room",
@@ -160,10 +334,11 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
     )
     async def unwatch_room(room_id: int) -> str:
         try:
-            result = await manager.unwatch_room(room_id)
+            rid = _validate_room_id(room_id, required=True)
+            result = await manager.unwatch_room(rid)
             return _json_text(result)
         except Exception as exc:  # noqa: BLE001
-            return _json_text({"error": str(exc), "room_id": room_id})
+            return _json_text(_error_payload("unwatch_room", exc, room_id=room_id))
 
     @mcp.tool(
         name="list_watched_rooms",
@@ -199,29 +374,36 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
         fresh_frame: bool = False,
     ) -> List[TextContent | ImageContent]:
         try:
+            rid = _validate_room_id(room_id, required=True)
+            w_sec = _validate_bounded_float("window_sec", window_sec, min_val=0.0, max_val=MAX_WINDOW_SEC)
+            s_ts = _validate_non_negative_ts("since_ts", since_ts)
+            m_dm = _validate_bounded_int("max_danmaku", max_danmaku, min_val=0, max_val=MAX_DANMAKU_CEILING)
+            m_ch = _validate_bounded_int("max_chars", max_chars, min_val=1, max_val=MAX_CHARS_CEILING)
             snapshot = manager.get_snapshot(
-                room_id,
-                window_sec=window_sec,
-                since_ts=since_ts if since_ts > 0 else None,
-                max_danmaku=max_danmaku,
-                max_chars=max_chars,
+                rid,
+                window_sec=w_sec,
+                since_ts=s_ts if s_ts > 0 else None,
+                max_danmaku=m_dm,
+                max_chars=m_ch,
             )
         except Exception as exc:  # noqa: BLE001
-            return [TextContent(type="text", text=_json_text({"error": str(exc), "room_id": room_id}))]
+            return [TextContent(type="text", text=_json_text(_error_payload("get_live_snapshot", exc, room_id=room_id)))]
 
         contents: List[TextContent | ImageContent] = []
-        frame_meta: Optional[dict] = None
         if include_frame:
-            frame, meta = await manager.get_frame(room_id, fresh=fresh_frame)
+            try:
+                frame, meta = await manager.get_frame(rid, fresh=fresh_frame)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("get_live_snapshot(%s) frame capture failed: %s", rid, exc)
+                frame, meta = None, {"error": "frame capture failed"}
             if frame is not None:
-                frame_meta = {
+                snapshot["frame"] = {
                     "captured_at": format_timestamp(frame.ts, "%H:%M:%S"),
                     "age_sec": round(max(0.0, time.time() - frame.ts), 1),
                     "width": frame.width,
                     "height": frame.height,
                     "bytes": len(frame.jpeg),
                 }
-                snapshot["frame"] = frame_meta
                 contents.append(
                     ImageContent(
                         type="image",
@@ -232,7 +414,6 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
             else:
                 snapshot["frame"] = {"available": False, "reason": meta.get("error", "unavailable")}
 
-        # Put text first so all clients see structured context before optional image
         contents.insert(0, TextContent(type="text", text=_json_text(snapshot)))
         return contents
 
@@ -249,19 +430,14 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
         fresh: bool = True,
         return_format: str = "image",
     ) -> List[TextContent | ImageContent]:
-        fmt = (return_format or "image").strip().lower()
-        if fmt not in {"image", "file", "base64"}:
-            return [
-                TextContent(
-                    type="text",
-                    text=_json_text({"error": f"invalid return_format: {return_format} (expected image|file|base64)"}),
-                )
-            ]
-
         try:
-            frame, meta = await manager.get_frame(room_id, fresh=fresh)
+            rid = _validate_room_id(room_id, required=True)
+            fmt = (return_format or "image").strip().lower()
+            if fmt not in {"image", "file", "base64"}:
+                raise ValueError(f"invalid return_format: {return_format} (expected image|file|base64)")
+            frame, meta = await manager.get_frame(rid, fresh=fresh)
         except Exception as exc:  # noqa: BLE001
-            return [TextContent(type="text", text=_json_text({"error": str(exc), "room_id": room_id}))]
+            return [TextContent(type="text", text=_json_text(_error_payload("get_live_frame", exc, room_id=room_id)))]
 
         if frame is None:
             return [TextContent(type="text", text=_json_text(meta))]
@@ -289,7 +465,7 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
     @mcp.tool(
         name="search_live_history",
         description=(
-            "Search earlier speech transcripts and/or danmaku in a watched room's current live session "
+            "Search earlier speech transcripts, regular danmaku, or SuperChats in a watched room's current live session "
             "using case-insensitive substring matching. kind: 'all' | 'speech' | 'danmaku' | 'super_chat'."
         ),
     )
@@ -299,15 +475,15 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
         kind: str = "all",
         limit: int = 20,
     ) -> str:
-        if kind not in {"all", "speech", "danmaku", "super_chat"}:
-            return _json_text(
-                {"error": f"invalid kind: {kind} (expected all|speech|danmaku|super_chat)"}
-            )
         try:
-            res = manager.search_history(room_id, query, kind=kind, limit=limit)
+            rid = _validate_room_id(room_id, required=True)
+            lim = _validate_bounded_int("limit", limit, min_val=1, max_val=MAX_LIMIT_CEILING)
+            if kind not in {"all", "speech", "danmaku", "super_chat"}:
+                raise ValueError(f"invalid kind: {kind} (expected all|speech|danmaku|super_chat)")
+            res = manager.search_history(rid, query, kind=kind, limit=lim)
             return _json_text(res)
         except Exception as exc:  # noqa: BLE001
-            return _json_text({"error": str(exc), "room_id": room_id})
+            return _json_text(_error_payload("search_live_history", exc, room_id=room_id))
 
     # ---------------------------------------------------------------- Archived Session History Tools
 
@@ -326,17 +502,19 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
         limit: int = 20,
     ) -> str:
         try:
-            rid = room_id if room_id > 0 else None
+            rid = _validate_room_id(room_id, required=False)
+            d = _validate_bounded_int("days", days, min_val=0, max_val=MAX_DAYS)
+            lim = _validate_bounded_int("limit", limit, min_val=1, max_val=MAX_LIMIT_CEILING)
             sessions = await asyncio.to_thread(
                 manager.sessions.list_sessions,
-                room_id=rid,
+                room_id=rid if rid > 0 else None,
                 query=query,
-                days=days,
-                limit=limit,
+                days=d,
+                limit=lim,
             )
             return _json_text({"count": len(sessions), "sessions": sessions})
         except Exception as exc:  # noqa: BLE001
-            return _json_text({"error": str(exc)})
+            return _json_text(_error_payload("list_sessions", exc))
 
     @mcp.tool(
         name="get_session_timeline",
@@ -358,20 +536,25 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
         max_danmaku: int = 80,
     ) -> str:
         try:
+            s_min = _validate_bounded_float("start_min", start_min, min_val=0.0, max_val=MAX_START_MIN)
+            d_min = _validate_bounded_float("duration_min", duration_min, min_val=0.0, max_val=MAX_DURATION_MIN)
+            a_ts = _validate_non_negative_ts("after_ts", after_ts)
+            m_ch = _validate_bounded_int("max_chars", max_chars, min_val=1, max_val=MAX_CHARS_CEILING)
+            m_dm = _validate_bounded_int("max_danmaku", max_danmaku, min_val=0, max_val=MAX_DANMAKU_CEILING)
             res = await asyncio.to_thread(
                 manager.sessions.get_session_timeline,
                 session_id,
-                start_min=start_min,
-                duration_min=duration_min,
-                after_ts=after_ts,
+                start_min=s_min,
+                duration_min=d_min,
+                after_ts=a_ts,
                 include_danmaku=include_danmaku,
                 include_super_chats=include_super_chats,
-                max_chars=max_chars,
-                max_danmaku=max_danmaku,
+                max_chars=m_ch,
+                max_danmaku=m_dm,
             )
             return _json_text(res)
         except Exception as exc:  # noqa: BLE001
-            return _json_text({"error": str(exc), "session_id": session_id})
+            return _json_text(_error_payload("get_session_timeline", exc, session_id=session_id))
 
     @mcp.tool(
         name="search_sessions",
@@ -390,18 +573,21 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
         limit: int = 30,
     ) -> str:
         try:
+            rid = _validate_room_id(room_id, required=False)
+            d = _validate_bounded_int("days", days, min_val=0, max_val=MAX_DAYS)
+            lim = _validate_bounded_int("limit", limit, min_val=1, max_val=MAX_LIMIT_CEILING)
             res = await asyncio.to_thread(
                 manager.sessions.search_sessions,
                 query,
-                room_id=room_id if room_id > 0 else None,
+                room_id=rid if rid > 0 else None,
                 session_id=session_id.strip() or None,
                 kind=kind,
-                days=days,
-                limit=limit,
+                days=d,
+                limit=lim,
             )
             return _json_text(res)
         except Exception as exc:  # noqa: BLE001
-            return _json_text({"error": str(exc), "query": query})
+            return _json_text(_error_payload("search_sessions", exc, query=query))
 
     # ---------------------------------------------------------------- Resources
 
@@ -432,9 +618,11 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
     )
     async def resource_room_timeline(room_id: str) -> str:
         try:
-            snap = manager.get_snapshot(int(room_id), window_sec=600.0)
+            rid = _validate_room_id(int(room_id), required=True)
+            snap = manager.get_snapshot(rid, window_sec=600.0)
         except Exception as exc:  # noqa: BLE001
-            return f"Error: {exc}"
+            err = _error_payload("resource_room_timeline", exc, room_id=room_id)
+            return f"Error ({err['error_code']}): {err['error']}"
         room = snap["room"]
         header = (
             f"# Room {room['room_id']} | {room['uname']} - {room['title']} "
@@ -447,6 +635,16 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
 
 def build_http_app(manager: RoomManager, cfg: Config, *, warmup_asr: bool = True) -> ASGIApp:
     """Build the Starlette ASGI app for Streamable HTTP with shared RoomManager lifespan + Bearer auth."""
+    if (
+        not is_loopback_host(cfg.mcp.host)
+        and not cfg.mcp.auth_token
+        and not cfg.mcp.allow_insecure_no_auth
+    ):
+        raise ValueError(
+            f"Refusing to bind streamable-http to non-loopback host '{cfg.mcp.host}' without auth_token. "
+            "Set MCP_AUTH_TOKEN, bind to 127.0.0.1, or explicitly set allow_insecure_no_auth=True."
+        )
+
     mcp = create_mcp_server(manager, cfg)
     inner_app: Starlette = mcp.streamable_http_app()
 
@@ -464,9 +662,9 @@ def build_http_app(manager: RoomManager, cfg: Config, *, warmup_asr: bool = True
     if cfg.mcp.auth_token:
         return BearerAuthMiddleware(inner_app, cfg.mcp.auth_token, exempt_paths=("/healthz",))
 
-    if cfg.mcp.host not in ("127.0.0.1", "localhost", "::1"):
+    if not is_loopback_host(cfg.mcp.host):
         logger.warning(
-            "MCP_AUTH_TOKEN is empty while binding to %s! Set MCP_AUTH_TOKEN before exposing to public networks.",
+            "Starting WITHOUT Bearer auth on non-loopback host %s because allow_insecure_no_auth=true!",
             cfg.mcp.host,
         )
     return inner_app

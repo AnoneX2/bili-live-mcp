@@ -4,12 +4,17 @@ services:
     container_name: bili-live-mcp
     restart: unless-stopped
     ports:
-      - "${PORT:-8766}:8766"
+      # Safe default: expose only on host loopback (for Caddy/Nginx/Cloudflare Tunnel/Tailscale).
+      # Set BIND_IP=0.0.0.0 in .env only if you intentionally expose the port directly.
+      - "${BIND_IP:-127.0.0.1}:${PORT:-8766}:8766"
     environment:
       PORT: "8766"
       BILI_MCP_TRANSPORT: "streamable-http"
       BILI_MCP_HOST: "0.0.0.0"
-      MCP_AUTH_TOKEN: "${MCP_AUTH_TOKEN:-}"
+      # Required! docker compose will refuse to start if MCP_AUTH_TOKEN is missing or empty.
+      MCP_AUTH_TOKEN: "${MCP_AUTH_TOKEN:?MCP_AUTH_TOKEN is required; copy .env.example to .env and set a random token}"
+      BILI_MCP_ALLOWED_HOSTS: "${BILI_MCP_ALLOWED_HOSTS:-}"
+      BILI_MCP_ALLOWED_ORIGINS: "${BILI_MCP_ALLOWED_ORIGINS:-}"
       BILI_MCP_ROOMS: "${BILI_MCP_ROOMS:-}"
       BILI_MCP_MAX_ROOMS: "${BILI_MCP_MAX_ROOMS:-3}"
       BILI_MCP_IDLE_UNWATCH_SEC: "${BILI_MCP_IDLE_UNWATCH_SEC:-0}"

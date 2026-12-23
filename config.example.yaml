@@ -75,9 +75,16 @@ context:
 mcp:
   # streamable-http (recommended for cloud VPS) | stdio (local single-client)
   transport: "streamable-http"
-  host: "0.0.0.0"
+  # Safe default is 127.0.0.1. Set 0.0.0.0 + MCP_AUTH_TOKEN for cloud / Docker.
+  host: "127.0.0.1"
   port: 8766
   path: "/mcp"
   # Prefer setting MCP_AUTH_TOKEN via environment variable rather than committing here.
+  # Required whenever host is not loopback (127.0.0.1 / localhost / ::1).
   auth_token: ""
+  allow_insecure_no_auth: false
+  # Optional Host allowlist for DNS rebinding protection behind reverse proxies.
+  # Example: ["bili-mcp.example.com"]
+  allowed_hosts: []
+  allowed_origins: []
   stateless_http: false

@@ -58,7 +58,7 @@ Verify health:
 curl http://127.0.0.1:8766/healthz
 ```
 
-> Put Caddy / Nginx / Cloudflare Tunnel in front of port `8766` for HTTPS, or connect over Tailscale / WireGuard. Never expose an unauthenticated port to the public internet.
+> By default `docker-compose.yml` requires a non-empty `MCP_AUTH_TOKEN` and binds only to `127.0.0.1:8766` on the host. Put Caddy / Nginx / Cloudflare Tunnel in front of `127.0.0.1:8766` for HTTPS, or connect over Tailscale / WireGuard. Optionally set `BILI_MCP_ALLOWED_HOSTS=your-domain.example` to enable strict Host/Origin DNS rebinding checks behind your reverse proxy.
 
 ### Optional: Bilibili Login Cookie (Recommended for Overseas Servers)
 Anonymous viewing works, but Bilibili masks danmaku usernames and applies stricter `-352` risk checks on datacenter IPs. To add a login cookie:
@@ -126,9 +126,11 @@ Works out of the box without `config.yaml` (copy `config.example.yaml` to `confi
 
 | Variable | Default | Description |
 |---|---|---|
-| `MCP_AUTH_TOKEN` | *(empty)* | Bearer token required for `/mcp` requests |
+| `MCP_AUTH_TOKEN` | *(required on non-loopback)* | Bearer token required for `/mcp` requests; non-loopback startup fails if empty |
+| `BIND_IP` | `127.0.0.1` | Host interface published by `docker-compose.yml` |
 | `PORT` / `BILI_MCP_PORT` | `8766` | HTTP listen port |
-| `BILI_MCP_HOST` | `0.0.0.0` | Bind address |
+| `BILI_MCP_HOST` | `127.0.0.1` (`0.0.0.0` in Docker) | Bind address inside process |
+| `BILI_MCP_ALLOWED_HOSTS` | *(empty)* | Comma-separated Host allowlist enabling strict DNS rebinding protection behind reverse proxies |
 | `BILI_MCP_TRANSPORT` | `streamable-http` | `streamable-http` or `stdio` |
 | `BILI_MCP_ROOMS` | *(empty)* | Comma-separated room IDs to pre-watch on boot |
 | `BILI_MCP_MAX_ROOMS` | `3` | Max concurrent watched rooms |

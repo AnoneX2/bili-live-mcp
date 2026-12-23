@@ -306,7 +306,7 @@ async def test_http_bearer_auth_and_healthz(tmp_path):
     # Enter Starlette lifespan so StreamableHTTPSessionManager is running
     async with app._app.router.lifespan_context(app._app):
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8766") as client:
             # /healthz is exempt from Bearer auth
             r_health = await client.get("/healthz")
             assert r_health.status_code == 200

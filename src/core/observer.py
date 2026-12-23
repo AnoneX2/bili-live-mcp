@@ -5,6 +5,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -85,6 +88,7 @@ class RoomObserver:
         self._hub: Optional[DanmakuHub] = None
         self._grabber: Optional[FrameGrabber] = None
         self._frame_lock = asyncio.Lock()
+        self._dump_lock = threading.Lock()
         self._utt_queue: Optional[asyncio.Queue] = None
         self._asr_task: Optional[asyncio.Task] = None
         self._last_asr_ts: float = 0.0
@@ -422,6 +426,7 @@ class RoomObserver:
         logger.info("[%s] 载入历史弹幕 %d 条", self.label, len(history))
 
     def _write_dump(self, dump: dict, final: bool) -> bool:
+        tmp_path: Optional[Path] = None
         try:
             counts = dump.get("counts") or {}
             if (
@@ -435,9 +440,20 @@ class RoomObserver:
             )
             path = self._cfg.data_path / "sessions" / f"{self.room_id}-{stamp}.json"
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(dump, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(path)
+            payload = json.dumps(dump, ensure_ascii=False)
+            with self._dump_lock:
+                fd, raw_tmp = tempfile.mkstemp(
+                    dir=str(path.parent),
+                    prefix=f".{path.stem}.",
+                    suffix=".tmp",
+                )
+                tmp_path = Path(raw_tmp)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(payload)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, path)
+                tmp_path = None
             if final:
                 logger.info(
                     "[%s] 本场结束：语音 %d 句 / 弹幕 %d 条 / SC %d 条，存档 %s",
@@ -451,6 +467,12 @@ class RoomObserver:
         except OSError as exc:
             logger.warning("[%s] 本场上下文存档失败: %s", self.label, exc)
             return False
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def _export_dump(self, ctx: RoomContext) -> dict:
         return ctx.export_session(

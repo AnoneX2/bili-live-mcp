@@ -114,14 +114,27 @@ class ContextConfig:
     session_super_chat_limit: int = 1000
 
 
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
+
+
+def is_loopback_host(host: str) -> bool:
+    return (host or "").strip().lower() in LOOPBACK_HOSTS
+
+
 @dataclass
 class MCPConfig:
     transport: str = "streamable-http"  # streamable-http | stdio
-    host: str = "0.0.0.0"
+    # Safe default: bind loopback locally. Set BILI_MCP_HOST=0.0.0.0 + MCP_AUTH_TOKEN for cloud.
+    host: str = "127.0.0.1"
     port: int = 8766
     path: str = "/mcp"
-    # Bearer token for streamable-http; empty disables auth (only safe on localhost/VPN).
+    # Bearer token for streamable-http; REQUIRED when binding to non-loopback hosts.
     auth_token: str = ""
+    # Explicit opt-in to disable the non-loopback auth requirement (NOT recommended on public networks).
+    allow_insecure_no_auth: bool = False
+    # Optional Host allowlist for DNS rebinding protection behind reverse proxies (e.g. ["bili-mcp.example.com"]).
+    allowed_hosts: List[str] = field(default_factory=list)
+    allowed_origins: List[str] = field(default_factory=list)
     stateless_http: bool = False
 
 
@@ -197,6 +210,21 @@ class Config:
             errors.append(f"mcp.transport invalid: {self.mcp.transport}")
         if not (1 <= int(self.mcp.port) <= 65535):
             errors.append("mcp.port must be in 1..65535")
+        if (
+            self.mcp.transport == "streamable-http"
+            and not is_loopback_host(self.mcp.host)
+            and not self.mcp.auth_token
+            and not self.mcp.allow_insecure_no_auth
+        ):
+            errors.append(
+                f"refusing to bind streamable-http to non-loopback host '{self.mcp.host}' without MCP_AUTH_TOKEN. "
+                "Set MCP_AUTH_TOKEN (recommended), bind to 127.0.0.1, or explicitly set "
+                "mcp.allow_insecure_no_auth=true (BILI_MCP_ALLOW_INSECURE_NO_AUTH=1) on a trusted private network."
+            )
+        if not isinstance(self.mcp.allowed_hosts, list):
+            errors.append("mcp.allowed_hosts must be a list of strings")
+        if not isinstance(self.mcp.allowed_origins, list):
+            errors.append("mcp.allowed_origins must be a list of strings")
         for spec in self.app.rooms:
             if spec.room_id <= 0:
                 errors.append(f"invalid room_id: {spec.room_id}")
@@ -272,6 +300,12 @@ def _apply_env(cfg: Config) -> None:
         cfg.mcp.path = v.strip()
     if v := os.environ.get("MCP_AUTH_TOKEN"):
         cfg.mcp.auth_token = v.strip()
+    if v := os.environ.get("BILI_MCP_ALLOW_INSECURE_NO_AUTH"):
+        cfg.mcp.allow_insecure_no_auth = v.strip().lower() in {"1", "true", "yes", "on"}
+    if v := os.environ.get("BILI_MCP_ALLOWED_HOSTS"):
+        cfg.mcp.allowed_hosts = [x.strip() for x in v.split(",") if x.strip()]
+    if v := os.environ.get("BILI_MCP_ALLOWED_ORIGINS"):
+        cfg.mcp.allowed_origins = [x.strip() for x in v.split(",") if x.strip()]
     if v := os.environ.get("BILI_MCP_PERIODIC_FRAME"):
         cfg.stream.enable_periodic_frame = v.strip().lower() in {"1", "true", "yes", "on"}
 
