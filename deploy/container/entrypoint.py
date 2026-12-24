@@ -42,7 +42,7 @@ MODEL_FILES = {
     ),
     "joiner-1920ms.onnx": (
         10260467,
-        "03781c98165a2385024c9cecdd2b6b13310d81db23a62c7da420782c915cf81",
+        "03781c98165a2385024c9cecdd2b6b13310d81db23a62c7da420782c2915cf81",
         "sha256",
     ),
 }
