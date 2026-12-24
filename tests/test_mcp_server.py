@@ -85,7 +85,7 @@ class _FakeObserver:
 
     def get_snapshot(self, **kwargs):
         self.touch()
-        tl = self.ctx.query_timeline(**kwargs)
+        tl = self.ctx.query_timeline(streamer=self.uname, **kwargs)
         return {
             "room": {
                 "room_id": self.room_id,
@@ -93,7 +93,7 @@ class _FakeObserver:
                 "state": self.state,
                 "is_live": self.is_live,
                 "title": self.title,
-                "uname": self.uname,
+                "streamer": self.uname,
                 "area_name": self.area_name,
                 "online": self.online,
                 "live_time": "2026-12-23 20:00:00",
@@ -106,9 +106,9 @@ class _FakeObserver:
         self.touch()
         return Frame(jpeg=b"\xff\xd8\xff\xe0FAKEJPEG\xff\xd9", ts=5010.0, width=640, height=360)
 
-    def search_history(self, query: str, *, kind: str = "all", limit: int = 20):
+    def search_history(self, query: str = "", *, kind: str = "all", limit: int = 20):
         self.touch()
-        return self.ctx.search(query, kind=kind, limit=limit)
+        return self.ctx.search(query, kind=kind, limit=limit, streamer=self.uname)
 
 
 class _StubBiliAPI:
@@ -228,12 +228,30 @@ async def test_mcp_tools_direct_invocation(tmp_path, monkeypatch):
     watch_payload = json.loads(watch_blocks[0].text)
     assert watch_payload["room"]["room_id"] == 777000
 
-    # Call get_live_snapshot (default include_frame=False -> text only)
+    # Call get_live_snapshot (default format="text", include_frame=False -> compact text only, no duplicate items)
     snap_blocks = _blocks(await mcp.call_tool("get_live_snapshot", {"room_id": 777, "window_sec": 0}))
     assert len(snap_blocks) == 1
     assert snap_blocks[0].type == "text"
     snap_payload = json.loads(snap_blocks[0].text)
     assert "测试语音识别" in snap_payload["timeline_text"]
+    assert "items" not in snap_payload
+
+    # Call get_live_snapshot with format="json" -> structured items only
+    snap_json_blocks = _blocks(
+        await mcp.call_tool("get_live_snapshot", {"room_id": 777, "window_sec": 0, "format": "json"})
+    )
+    snap_json = json.loads(snap_json_blocks[0].text)
+    assert "items" in snap_json
+    assert "timeline_text" not in snap_json
+    assert snap_json["items"][1]["sender"] == "观众1"
+    assert snap_json["items"][1]["sender_uid"] == 99
+
+    # Call search_live_history with empty query to list all danmaku
+    all_dm = json.loads(
+        _blocks(await mcp.call_tool("search_live_history", {"room_id": 777, "query": "", "kind": "danmaku"}))[0].text
+    )
+    assert all_dm["count"] == 1
+    assert all_dm["hits"][0]["sender"] == "观众1"
 
     # Call get_live_snapshot with include_frame=True -> text + image
     snap_img = _blocks(

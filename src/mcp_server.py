@@ -362,8 +362,9 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
         name="get_live_snapshot",
         description=(
             "Get the latest live context for a watched room: room metadata plus a chronological "
-            "timeline merging streamer speech transcripts and audience danmaku/SuperChat. "
+            "timeline merging streamer speech transcripts and audience danmaku/SuperChat, plus your account (uname/uid). "
             "Pass since_ts from the previous response's latest_ts for incremental polling (saves tokens). "
+            "format: 'text' (default, compact timeline_text with viewer uids), 'json' (structured items only), or 'both'. "
             "Defaults include_frame=false for text-only agents; set include_frame=true to also attach a JPEG frame."
         ),
     )
@@ -375,6 +376,7 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
         max_chars: int = 6000,
         include_frame: bool = False,
         fresh_frame: bool = False,
+        format: str = "text",
     ) -> List[TextContent | ImageContent]:
         try:
             rid = _validate_room_id(room_id, required=True)
@@ -382,12 +384,16 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
             s_ts = _validate_non_negative_ts("since_ts", since_ts)
             m_dm = _validate_bounded_int("max_danmaku", max_danmaku, min_val=0, max_val=MAX_DANMAKU_CEILING)
             m_ch = _validate_bounded_int("max_chars", max_chars, min_val=1, max_val=MAX_CHARS_CEILING)
+            fmt = (format or "text").strip().lower()
+            if fmt not in {"text", "json", "both"}:
+                raise ValueError(f"invalid format: {format} (expected text|json|both)")
             snapshot = manager.get_snapshot(
                 rid,
                 window_sec=w_sec,
                 since_ts=s_ts if s_ts > 0 else None,
                 max_danmaku=m_dm,
                 max_chars=m_ch,
+                output_format=fmt,
             )
             snapshot["account"] = manager.account_info()
         except Exception as exc:  # noqa: BLE001
@@ -495,13 +501,15 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
     @mcp.tool(
         name="search_live_history",
         description=(
-            "Search earlier speech transcripts, regular danmaku, or SuperChats in a watched room's current live session "
-            "using case-insensitive substring matching. kind: 'all' | 'speech' | 'danmaku' | 'super_chat'."
+            "Search or list earlier speech transcripts, regular danmaku, or SuperChats in a watched room's current live session. "
+            "query uses case-insensitive substring matching (NOT regex/wildcards). "
+            "Pass query='' (empty string) to list the latest entries of the given kind (e.g. kind='super_chat' to list all SCs). "
+            "kind: 'all' | 'speech' | 'danmaku' | 'super_chat'."
         ),
     )
     async def search_live_history(
         room_id: int,
-        query: str,
+        query: str = "",
         kind: str = "all",
         limit: int = 20,
     ) -> str:
@@ -520,9 +528,10 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
     @mcp.tool(
         name="list_sessions",
         description=(
-            "List archived past (and checkpointed) live stream sessions stored on disk. "
-            "Use this to answer questions about previous/offline streams (e.g. 'what did streamer A talk about last night?'). "
-            "Filter optionally by room_id, query (matches streamer name/alias/title/area), and trailing days (0 = all)."
+            "List archived (and currently live checkpointed) sessions stored on disk. "
+            "Each session includes state ('live' | 'ended'), live_time (when the streamer started broadcasting), "
+            "and observed_* fields (the time span actually observed by this server, which may start after live_time). "
+            "Filter optionally by room_id, query (matches streamer/alias/title/area), and trailing days (0 = all)."
         ),
     )
     async def list_sessions(
@@ -535,12 +544,14 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
             rid = _validate_room_id(room_id, required=False)
             d = _validate_bounded_int("days", days, min_val=0, max_val=MAX_DAYS)
             lim = _validate_bounded_int("limit", limit, min_val=1, max_val=MAX_LIMIT_CEILING)
+            active_ids = manager.active_session_ids()
             sessions = await asyncio.to_thread(
                 manager.sessions.list_sessions,
                 room_id=rid if rid > 0 else None,
                 query=query,
                 days=d,
                 limit=lim,
+                active_session_ids=active_ids,
             )
             return _json_text({"count": len(sessions), "sessions": sessions})
         except Exception as exc:  # noqa: BLE001
@@ -549,10 +560,11 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
     @mcp.tool(
         name="get_session_timeline",
         description=(
-            "Read a chronological time slice of an archived live session by session_id (from list_sessions). "
-            "Defaults to speech + SuperChats only (include_danmaku=false) so you can summarize long streams with low tokens; "
-            "set include_danmaku=true to include regular audience danmaku. "
-            "Use start_min + duration_min (0 = until end) and follow next_after_ts / next_start_min when has_more=true."
+            "Read a chronological time slice of a session by session_id (from list_sessions or search_sessions). "
+            "start_min is measured relative to that session's observed_started_at (NOT wall clock), so always pair "
+            "offset_min from search_sessions with its exact session_id. "
+            "format: 'text' (default, compact timeline_text only to save tokens), 'json' (structured items only), or 'both'. "
+            "Defaults to speech + SuperChats (include_danmaku=false); follow next_after_ts / next_start_min when has_more=true."
         ),
     )
     async def get_session_timeline(
@@ -564,6 +576,7 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
         include_super_chats: bool = True,
         max_chars: int = 8000,
         max_danmaku: int = 80,
+        format: str = "text",
     ) -> str:
         try:
             s_min = _validate_bounded_float("start_min", start_min, min_val=0.0, max_val=MAX_START_MIN)
@@ -571,6 +584,10 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
             a_ts = _validate_non_negative_ts("after_ts", after_ts)
             m_ch = _validate_bounded_int("max_chars", max_chars, min_val=1, max_val=MAX_CHARS_CEILING)
             m_dm = _validate_bounded_int("max_danmaku", max_danmaku, min_val=0, max_val=MAX_DANMAKU_CEILING)
+            fmt = (format or "text").strip().lower()
+            if fmt not in {"text", "json", "both"}:
+                raise ValueError(f"invalid format: {format} (expected text|json|both)")
+            active_ids = manager.active_session_ids()
             res = await asyncio.to_thread(
                 manager.sessions.get_session_timeline,
                 session_id,
@@ -581,6 +598,8 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
                 include_super_chats=include_super_chats,
                 max_chars=m_ch,
                 max_danmaku=m_dm,
+                output_format=fmt,
+                active_session_ids=active_ids,
             )
             return _json_text(res)
         except Exception as exc:  # noqa: BLE001
@@ -589,13 +608,15 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
     @mcp.tool(
         name="search_sessions",
         description=(
-            "Search archived live sessions for a keyword/phrase across one session_id or all recent sessions. "
-            "Returns matching lines with session_id and offset_min so you can expand surrounding context via get_session_timeline. "
+            "Search or list entries across one session_id or recent archived sessions. "
+            "query uses case-insensitive substring matching (NOT regex/wildcards); pass query='' to list entries of the given kind. "
+            "Each hit returns session_id and offset_min (minutes since that session's observed_started_at): "
+            "always pass BOTH session_id and start_min=max(0, offset_min-2) into get_session_timeline to expand context. "
             "kind: 'all' | 'speech' | 'danmaku' | 'super_chat'."
         ),
     )
     async def search_sessions(
-        query: str,
+        query: str = "",
         room_id: int = 0,
         session_id: str = "",
         kind: str = "all",
@@ -606,6 +627,7 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
             rid = _validate_room_id(room_id, required=False)
             d = _validate_bounded_int("days", days, min_val=0, max_val=MAX_DAYS)
             lim = _validate_bounded_int("limit", limit, min_val=1, max_val=MAX_LIMIT_CEILING)
+            active_ids = manager.active_session_ids()
             res = await asyncio.to_thread(
                 manager.sessions.search_sessions,
                 query,
@@ -614,6 +636,7 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
                 kind=kind,
                 days=d,
                 limit=lim,
+                active_session_ids=active_ids,
             )
             return _json_text(res)
         except Exception as exc:  # noqa: BLE001
@@ -637,7 +660,10 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
         mime_type="application/json",
     )
     async def resource_archived_sessions() -> str:
-        sessions = await asyncio.to_thread(manager.sessions.list_sessions, days=7, limit=20)
+        active_ids = manager.active_session_ids()
+        sessions = await asyncio.to_thread(
+            manager.sessions.list_sessions, days=7, limit=20, active_session_ids=active_ids
+        )
         return _json_text({"count": len(sessions), "sessions": sessions})
 
     @mcp.resource(
@@ -649,16 +675,17 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
     async def resource_room_timeline(room_id: str) -> str:
         try:
             rid = _validate_room_id(int(room_id), required=True)
-            snap = manager.get_snapshot(rid, window_sec=600.0)
+            snap = manager.get_snapshot(rid, window_sec=600.0, output_format="text")
         except Exception as exc:  # noqa: BLE001
             err = _error_payload("resource_room_timeline", exc, room_id=room_id)
             return f"Error ({err['error_code']}): {err['error']}"
         room = snap["room"]
+        streamer = room.get("streamer") or room.get("uname") or ""
         header = (
-            f"# Room {room['room_id']} | {room['uname']} - {room['title']} "
+            f"# Room {room['room_id']} | {streamer} - {room['title']} "
             f"[{room['state']}, online={room['online']}, clock={room['clock']}]\n"
         )
-        return header + (snap["timeline_text"] or "(no speech or danmaku captured yet)")
+        return header + (snap.get("timeline_text") or "(no speech or danmaku captured yet)")
 
     return mcp
 

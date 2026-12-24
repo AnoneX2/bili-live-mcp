@@ -279,6 +279,15 @@ class RoomManager:
     def list_rooms(self) -> List[Dict[str, Any]]:
         return [obs.status() for obs in self._observers.values()]
 
+    def active_session_ids(self) -> set[str]:
+        """Return session_ids for observers currently in live state."""
+        ids: set[str] = set()
+        for obs in self._observers.values():
+            sid = getattr(obs, "current_session_id", None)
+            if sid:
+                ids.add(sid)
+        return ids
+
     # ---------------------------------------------------------------- Context / Frame / Search
 
     def get_snapshot(
@@ -289,6 +298,7 @@ class RoomManager:
         since_ts: Optional[float] = None,
         max_danmaku: int = 50,
         max_chars: int = 6000,
+        output_format: str = "text",
     ) -> Dict[str, Any]:
         obs = self._find_observer(int(room_id))
         if obs is None:
@@ -300,6 +310,7 @@ class RoomManager:
             since_ts=since_ts,
             max_danmaku=max_danmaku,
             max_chars=max_chars,
+            output_format=output_format,
         )
 
     async def get_frame(
@@ -418,7 +429,7 @@ class RoomManager:
     def search_history(
         self,
         room_id: int,
-        query: str,
+        query: str = "",
         *,
         kind: str = "all",
         limit: int = 20,

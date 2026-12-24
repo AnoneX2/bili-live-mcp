@@ -106,6 +106,13 @@ class RoomObserver:
         return self.state == "live"
 
     @property
+    def current_session_id(self) -> Optional[str]:
+        if not self.is_live or not self.room_id:
+            return None
+        stamp = format_timestamp(self._ctx.started_at, "%Y%m%d-%H%M%S")
+        return f"{self.room_id}-{stamp}"
+
+    @property
     def is_running(self) -> bool:
         return self._task is not None and not self._task.done()
 
@@ -183,6 +190,7 @@ class RoomObserver:
         since_ts: Optional[float] = None,
         max_danmaku: int = 50,
         max_chars: int = 6000,
+        output_format: str = "text",
     ) -> Dict[str, Any]:
         self.touch()
         timeline = self._ctx.query_timeline(
@@ -190,15 +198,18 @@ class RoomObserver:
             since_ts=since_ts,
             max_danmaku=max_danmaku,
             max_chars=max_chars,
+            output_format=output_format,
+            streamer=self.uname,
         )
         return {
             "room": {
                 "room_id": self.room_id,
+                "session_id": self.current_session_id,
                 "alias": self.alias,
                 "state": self.state,
                 "is_live": self.is_live,
                 "title": self.title,
-                "uname": self.uname,
+                "streamer": self.uname,
                 "area_name": self.area_name,
                 "online": self.online,
                 "live_time": self._live_time,
@@ -225,13 +236,13 @@ class RoomObserver:
 
     def search_history(
         self,
-        query: str,
+        query: str = "",
         *,
         kind: str = "all",
         limit: int = 20,
     ) -> List[Dict[str, Any]]:
         self.touch()
-        return self._ctx.search(query, kind=kind, limit=limit)
+        return self._ctx.search(query, kind=kind, limit=limit, streamer=self.uname)
 
     # ---------------------------------------------------------------- Main Loop
 
@@ -474,7 +485,7 @@ class RoomObserver:
                 except OSError:
                     pass
 
-    def _export_dump(self, ctx: RoomContext) -> dict:
+    def _export_dump(self, ctx: RoomContext, *, final: bool) -> dict:
         return ctx.export_session(
             self.room_id,
             self.title,
@@ -482,10 +493,11 @@ class RoomObserver:
             uname=self.uname,
             alias=self.alias,
             area_name=self.area_name,
+            final=final,
         )
 
     def _write_session(self, ctx: RoomContext, final: bool) -> bool:
-        return self._write_dump(self._export_dump(ctx), final)
+        return self._write_dump(self._export_dump(ctx, final=final), final)
 
     def _restore_context(self, info: RoomInfo) -> Optional[RoomContext]:
         if not info.live_time:
@@ -526,7 +538,7 @@ class RoomObserver:
             except asyncio.TimeoutError:
                 pass
             try:
-                dump = self._export_dump(ctx)
+                dump = self._export_dump(ctx, final=False)
                 await asyncio.to_thread(self._write_dump, dump, False)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("[%s] 定期存档失败: %s", self.label, exc)

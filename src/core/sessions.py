@@ -7,7 +7,7 @@ import json
 import re
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import AbstractSet, Any, Dict, List, Optional, Tuple
 
 from ..config import Config
 from ..util.timezone import format_timestamp
@@ -25,6 +25,7 @@ def _extract_entries(
 ) -> List[Dict[str, Any]]:
     """Extract normalized chronological entries from a session dump (supports legacy & new schema)."""
     entries: List[Dict[str, Any]] = []
+    speech_sender = _one_line(str(dump.get("uname") or dump.get("streamer") or "")) or "主播"
 
     if include_speech:
         for item in dump.get("transcript") or []:
@@ -42,7 +43,7 @@ def _extract_entries(
                     "ts": round(ts, 3),
                     "time": format_timestamp(ts, "%H:%M:%S"),
                     "kind": "speech",
-                    "uname": "",
+                    "sender": speech_sender,
                     "text": text,
                 }
             )
@@ -59,20 +60,22 @@ def _extract_entries(
                 ts = float(item["ts"])
             except (KeyError, TypeError, ValueError):
                 continue
-            uname = _one_line(str(item.get("uname") or ""))
-            key = (round(ts, 3), uname, text)
+            sender = _one_line(str(item.get("sender") or item.get("uname") or ""))
+            key = (round(ts, 3), sender, text)
             if key in seen_sc:
                 continue
             seen_sc.add(key)
-            entries.append(
-                {
-                    "ts": round(ts, 3),
-                    "time": format_timestamp(ts, "%H:%M:%S"),
-                    "kind": "super_chat",
-                    "uname": uname,
-                    "text": text,
-                }
-            )
+            entry: Dict[str, Any] = {
+                "ts": round(ts, 3),
+                "time": format_timestamp(ts, "%H:%M:%S"),
+                "kind": "super_chat",
+                "sender": sender,
+                "text": text,
+            }
+            uid = int(item.get("sender_uid") or item.get("uid") or 0)
+            if uid:
+                entry["sender_uid"] = uid
+            entries.append(entry)
 
     for item in dump.get("danmaku") or []:
         if not isinstance(item, dict):
@@ -90,21 +93,26 @@ def _extract_entries(
             ts = float(item["ts"])
         except (KeyError, TypeError, ValueError):
             continue
-        uname = _one_line(str(item.get("uname") or ""))
+        sender = _one_line(str(item.get("sender") or item.get("uname") or ""))
         if is_sc:
-            key = (round(ts, 3), uname, text)
+            key = (round(ts, 3), sender, text)
             if key in seen_sc:
                 continue
             seen_sc.add(key)
-        entries.append(
-            {
-                "ts": round(ts, 3),
-                "time": format_timestamp(ts, "%H:%M:%S"),
-                "kind": "super_chat" if is_sc else "danmaku",
-                "uname": uname,
-                "text": text,
-            }
-        )
+        entry = {
+            "ts": round(ts, 3),
+            "time": format_timestamp(ts, "%H:%M:%S"),
+            "kind": "super_chat" if is_sc else "danmaku",
+            "sender": sender,
+            "text": text,
+        }
+        uid = int(item.get("sender_uid") or item.get("uid") or 0)
+        if uid:
+            entry["sender_uid"] = uid
+        reply_mid = int(item.get("reply_mid") or 0)
+        if reply_mid:
+            entry["reply_mid"] = reply_mid
+        entries.append(entry)
 
     entries.sort(key=lambda e: e["ts"])
     return entries
@@ -122,19 +130,44 @@ def _session_base_ts(dump: Dict[str, Any], entries: Optional[List[Dict[str, Any]
     return 0.0
 
 
-def _session_summary(session_id: str, dump: Dict[str, Any]) -> Dict[str, Any]:
+def _session_summary(
+    session_id: str,
+    dump: Dict[str, Any],
+    *,
+    active_session_ids: Optional[AbstractSet[str]] = None,
+) -> Dict[str, Any]:
     try:
         started_at = float(dump.get("started_at") or 0.0)
     except (TypeError, ValueError):
         started_at = 0.0
+
+    is_live = bool(active_session_ids and session_id in active_session_ids)
+    raw_ended = dump.get("ended_at")
+    raw_updated = dump.get("updated_at")
+
     try:
-        ended_at = float(dump.get("ended_at") or started_at)
+        updated_at = float(raw_updated or raw_ended or started_at)
     except (TypeError, ValueError):
-        ended_at = started_at
+        updated_at = started_at
+
+    ended_at: Optional[float]
+    if is_live:
+        ended_at = None
+    else:
+        try:
+            ended_at = float(raw_ended) if raw_ended is not None else updated_at
+        except (TypeError, ValueError):
+            ended_at = updated_at
+
+    end_ref = updated_at if is_live else (ended_at or updated_at)
     try:
-        duration_sec = float(dump.get("duration_sec") or max(0.0, ended_at - started_at))
+        observed_sec = float(
+            dump.get("observed_sec")
+            or dump.get("duration_sec")
+            or max(0.0, end_ref - started_at)
+        )
     except (TypeError, ValueError):
-        duration_sec = max(0.0, ended_at - started_at)
+        observed_sec = max(0.0, end_ref - started_at)
 
     counts = dump.get("counts") or {}
     t_count = int(
@@ -150,18 +183,21 @@ def _session_summary(session_id: str, dump: Dict[str, Any]) -> Dict[str, Any]:
 
     return {
         "session_id": session_id,
+        "state": "live" if is_live else "ended",
         "room_id": int(dump.get("room_id") or 0),
-        "uname": str(dump.get("uname") or ""),
+        "streamer": str(dump.get("uname") or dump.get("streamer") or ""),
         "alias": str(dump.get("alias") or ""),
         "title": str(dump.get("title") or ""),
         "area_name": str(dump.get("area_name") or ""),
         "live_time": str(dump.get("live_time") or ""),
-        "started_at": round(started_at, 1),
-        "started_time": format_timestamp(started_at, "%Y-%m-%d %H:%M:%S") if started_at > 0 else "",
-        "ended_at": round(ended_at, 1),
-        "ended_time": format_timestamp(ended_at, "%Y-%m-%d %H:%M:%S") if ended_at > 0 else "",
-        "duration_sec": round(duration_sec, 1),
-        "duration_min": round(duration_sec / 60.0, 1),
+        "observed_started_at": round(started_at, 1),
+        "observed_start_time": format_timestamp(started_at, "%Y-%m-%d %H:%M:%S") if started_at > 0 else "",
+        "observed_updated_at": round(updated_at, 1),
+        "observed_updated_time": format_timestamp(updated_at, "%Y-%m-%d %H:%M:%S") if updated_at > 0 else "",
+        "ended_at": round(ended_at, 1) if ended_at else None,
+        "ended_time": format_timestamp(ended_at, "%Y-%m-%d %H:%M:%S") if ended_at else None,
+        "observed_sec": round(observed_sec, 1),
+        "observed_min": round(observed_sec / 60.0, 1),
         "counts": {
             "transcript": t_count,
             "danmaku": dm_count,
@@ -222,6 +258,7 @@ class SessionStore:
         days: int = 7,
         limit: int = 20,
         now: Optional[float] = None,
+        active_session_ids: Optional[AbstractSet[str]] = None,
     ) -> List[Dict[str, Any]]:
         if days < 0:
             raise ValueError("days must be >= 0")
@@ -238,10 +275,10 @@ class SessionStore:
             dump = self._load_file(file)
             if dump is None:
                 continue
-            summary = _session_summary(file.stem, dump)
+            summary = _session_summary(file.stem, dump, active_session_ids=active_session_ids)
             if room_id is not None and int(room_id) > 0 and summary["room_id"] != int(room_id):
                 continue
-            ref_ts = max(summary["ended_at"], summary["started_at"])
+            ref_ts = max(summary["observed_updated_at"], summary["observed_started_at"])
             if cutoff > 0 and ref_ts > 0 and ref_ts < cutoff:
                 continue
             if needle:
@@ -249,7 +286,7 @@ class SessionStore:
                     [
                         summary["session_id"],
                         str(summary["room_id"]),
-                        summary["uname"],
+                        summary["streamer"],
                         summary["alias"],
                         summary["title"],
                         summary["area_name"],
@@ -260,7 +297,7 @@ class SessionStore:
                     continue
             results.append(summary)
 
-        results.sort(key=lambda item: item["started_at"], reverse=True)
+        results.sort(key=lambda item: item["observed_started_at"], reverse=True)
         return results[:limit]
 
     def get_session_timeline(
@@ -274,7 +311,11 @@ class SessionStore:
         include_super_chats: bool = True,
         max_chars: int = 8000,
         max_danmaku: int = 80,
+        output_format: str = "text",  # text | json | both
+        active_session_ids: Optional[AbstractSet[str]] = None,
     ) -> Dict[str, Any]:
+        if output_format not in {"text", "json", "both"}:
+            raise ValueError(f"invalid format: {output_format} (expected text|json|both)")
         if start_min < 0:
             raise ValueError("start_min must be >= 0")
         if duration_min < 0:
@@ -296,7 +337,7 @@ class SessionStore:
         if dump is None:
             raise ValueError(f"failed to parse session archive: {session_id}")
 
-        summary = _session_summary(path.stem, dump)
+        summary = _session_summary(path.stem, dump, active_session_ids=active_session_ids)
         entries = _extract_entries(
             dump,
             include_speech=True,
@@ -337,9 +378,9 @@ class SessionStore:
             if entry["kind"] == "speech":
                 line = f"- [{entry['time']} {tag_offset}][主播] {entry['text']}"
             elif entry["kind"] == "super_chat":
-                line = f"- [{entry['time']} {tag_offset}][SC] {entry['uname']}: {entry['text']}"
+                line = f"- [{entry['time']} {tag_offset}][SC] {entry['sender']}: {entry['text']}"
             else:
-                line = f"- [{entry['time']} {tag_offset}][弹幕] {entry['uname']}: {entry['text']}"
+                line = f"- [{entry['time']} {tag_offset}][弹幕] {entry['sender']}: {entry['text']}"
 
             cost = len(line) + 1
             if picked and chars + cost > max_chars:
@@ -347,8 +388,7 @@ class SessionStore:
                 first_dropped_ts = entry["ts"]
                 break
 
-            item_with_offset = {**entry, "offset_min": round(offset_min, 2)}
-            picked.append(item_with_offset)
+            picked.append({**entry, "offset_min": round(offset_min, 2)})
             lines.append(line)
             chars += cost
             if is_dm:
@@ -366,8 +406,9 @@ class SessionStore:
         if truncated:
             lines.append("...（本时间片因字数预算截断，请传入 next_after_ts 或 next_start_min 继续向后读取）")
 
-        return {
+        out: Dict[str, Any] = {
             "session": summary,
+            "format": output_format,
             "window": {
                 "start_min": start_min,
                 "duration_min": duration_min,
@@ -375,8 +416,6 @@ class SessionStore:
                 "include_danmaku": include_danmaku,
                 "include_super_chats": include_super_chats,
             },
-            "timeline_text": "\n".join(lines),
-            "items": picked,
             "truncated": truncated,
             "has_more": bool(truncated or has_later_entries),
             "next_start_min": next_start_min,
@@ -387,10 +426,15 @@ class SessionStore:
                 "total_filtered_entries": len(entries),
             },
         }
+        if output_format in {"text", "both"}:
+            out["timeline_text"] = "\n".join(lines)
+        if output_format in {"json", "both"}:
+            out["items"] = picked
+        return out
 
     def search_sessions(
         self,
-        query: str,
+        query: str = "",
         *,
         room_id: Optional[int] = None,
         session_id: Optional[str] = None,
@@ -398,7 +442,9 @@ class SessionStore:
         days: int = 7,
         limit: int = 30,
         now: Optional[float] = None,
+        active_session_ids: Optional[AbstractSet[str]] = None,
     ) -> Dict[str, Any]:
+        """Case-insensitive substring search across archived sessions (empty query lists all matching `kind`)."""
         if kind not in {"all", "speech", "danmaku", "super_chat"}:
             raise ValueError(f"invalid kind: {kind} (expected all|speech|danmaku|super_chat)")
         if days < 0:
@@ -407,9 +453,6 @@ class SessionStore:
             raise ValueError("limit must be >= 1")
 
         needle = (query or "").strip().lower()
-        if not needle:
-            return {"query": query, "kind": kind, "count": 0, "hits": []}
-
         days = min(int(days), 3650)
         now = now if now is not None else time.time()
         cutoff = (now - days * 86400.0) if days > 0 else 0.0
@@ -430,11 +473,11 @@ class SessionStore:
             dump = self._load_file(file)
             if dump is None:
                 continue
-            summary = _session_summary(file.stem, dump)
+            summary = _session_summary(file.stem, dump, active_session_ids=active_session_ids)
             if not session_id:
                 if room_id is not None and int(room_id) > 0 and summary["room_id"] != int(room_id):
                     continue
-                ref_ts = max(summary["ended_at"], summary["started_at"])
+                ref_ts = max(summary["observed_updated_at"], summary["observed_started_at"])
                 if cutoff > 0 and ref_ts > 0 and ref_ts < cutoff:
                     continue
 
@@ -448,26 +491,31 @@ class SessionStore:
             base_ts = _session_base_ts(dump, entries)
 
             for entry in entries:
-                haystack = f"{entry['uname']} {entry['text']}".lower()
-                if needle not in haystack:
-                    continue
+                if needle:
+                    haystack = f"{entry.get('sender', '')} {entry['text']}".lower()
+                    if needle not in haystack:
+                        continue
                 offset_min = round(max(0.0, (entry["ts"] - base_ts) / 60.0), 2) if base_ts > 0 else 0.0
-                hits.append(
-                    {
-                        "session_id": summary["session_id"],
-                        "room_id": summary["room_id"],
-                        "uname": summary["uname"],
-                        "alias": summary["alias"],
-                        "title": summary["title"],
-                        "started_time": summary["started_time"],
-                        "offset_min": offset_min,
-                        "ts": entry["ts"],
-                        "time": entry["time"],
-                        "kind": entry["kind"],
-                        "sender": entry["uname"],
-                        "text": entry["text"],
-                    }
-                )
+                hit: Dict[str, Any] = {
+                    "session_id": summary["session_id"],
+                    "offset_min": offset_min,
+                    "session_state": summary["state"],
+                    "room_id": summary["room_id"],
+                    "streamer": summary["streamer"],
+                    "alias": summary["alias"],
+                    "title": summary["title"],
+                    "observed_start_time": summary["observed_start_time"],
+                    "ts": entry["ts"],
+                    "time": entry["time"],
+                    "kind": entry["kind"],
+                    "sender": entry.get("sender", ""),
+                    "text": entry["text"],
+                }
+                if entry.get("sender_uid"):
+                    hit["sender_uid"] = entry["sender_uid"]
+                if entry.get("reply_mid"):
+                    hit["reply_mid"] = entry["reply_mid"]
+                hits.append(hit)
                 if len(hits) >= limit:
                     break
             if len(hits) >= limit:

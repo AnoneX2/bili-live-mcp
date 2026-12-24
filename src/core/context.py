@@ -113,6 +113,7 @@ class RoomContext:
         window_sec: float = 300.0,
         since_ts: Optional[float] = None,
         now: Optional[float] = None,
+        streamer: str = "",
     ) -> List[Dict[str, Any]]:
         now = now if now is not None else time.time()
         cutoff = 0.0
@@ -122,6 +123,7 @@ class RoomContext:
             cutoff = now - float(window_sec)
 
         strict = since_ts is not None and since_ts > 0
+        speech_sender = _one_line(streamer) or "主播"
         entries: List[Dict[str, Any]] = []
 
         for line in self.transcript:
@@ -140,7 +142,7 @@ class RoomContext:
                     "ts": round(line.ts, 3),
                     "time": format_timestamp(line.ts, "%H:%M:%S"),
                     "kind": "speech",
-                    "uname": "",
+                    "sender": speech_sender,
                     "text": clean,
                 }
             )
@@ -159,10 +161,11 @@ class RoomContext:
                 "ts": round(dm.ts, 3),
                 "time": format_timestamp(dm.ts, "%H:%M:%S"),
                 "kind": kind,
-                "uid": dm.uid,
-                "uname": _one_line(dm.uname),
+                "sender": _one_line(dm.uname),
                 "text": clean_text,
             }
+            if dm.uid:
+                item["sender_uid"] = dm.uid
             if dm.reply_mid:
                 item["reply_mid"] = dm.reply_mid
             entries.append(item)
@@ -171,14 +174,17 @@ class RoomContext:
         return entries
 
     @staticmethod
-    def format_entry(entry: Dict[str, Any]) -> str:
+    def format_entry(entry: Dict[str, Any], *, include_uid: bool = True) -> str:
         t = entry["time"]
         kind = entry["kind"]
         if kind == "speech":
             return f"- [{t}][主播] {entry['text']}"
+        sender = entry.get("sender", "")
+        uid = entry.get("sender_uid")
+        who = f"{sender}(uid:{uid})" if (include_uid and uid) else sender
         if kind == "super_chat":
-            return f"- [{t}][SC] {entry['uname']}: {entry['text']}"
-        return f"- [{t}][弹幕] {entry['uname']}: {entry['text']}"
+            return f"- [{t}][SC] {who}: {entry['text']}"
+        return f"- [{t}][弹幕] {who}: {entry['text']}"
 
     def query_timeline(
         self,
@@ -187,9 +193,13 @@ class RoomContext:
         since_ts: Optional[float] = None,
         max_danmaku: int = 50,
         max_chars: int = 6000,
+        output_format: str = "text",  # text | json | both
+        streamer: str = "",
         now: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Return merged speech + danmaku timeline with incremental cursor & budget trimming."""
+        if output_format not in {"text", "json", "both"}:
+            raise ValueError(f"invalid format: {output_format} (expected text|json|both)")
         if max_chars <= 0:
             raise ValueError("max_chars must be >= 1")
         if max_danmaku < 0:
@@ -200,7 +210,9 @@ class RoomContext:
         max_chars = min(int(max_chars), 50000)
         max_danmaku = min(int(max_danmaku), 500)
 
-        all_entries = self._collect_entries(window_sec=window_sec, since_ts=since_ts, now=now)
+        all_entries = self._collect_entries(
+            window_sec=window_sec, since_ts=since_ts, now=now, streamer=streamer
+        )
         total_matched = len(all_entries)
 
         kept_rev: List[Dict[str, Any]] = []
@@ -226,14 +238,8 @@ class RoomContext:
             default=float(since_ts or max(self.last_transcript_ts, self.last_danmaku_ts, 0.0)),
         )
 
-        lines: List[str] = []
-        if omitted:
-            lines.append(f"...（已省略较早的 {omitted} 条记录）")
-        lines.extend(self.format_entry(e) for e in picked)
-
-        return {
-            "items": picked,
-            "timeline_text": "\n".join(lines),
+        out: Dict[str, Any] = {
+            "format": output_format,
             "omitted": omitted,
             "latest_ts": latest_ts,
             "counts": {
@@ -244,24 +250,32 @@ class RoomContext:
                 "session_super_chat": self.super_chat_count,
             },
         }
+        if output_format in {"text", "both"}:
+            lines: List[str] = []
+            if omitted:
+                lines.append(f"...（已省略较早的 {omitted} 条记录）")
+            lines.extend(self.format_entry(e) for e in picked)
+            out["timeline_text"] = "\n".join(lines)
+        if output_format in {"json", "both"}:
+            out["items"] = picked
+        return out
 
     def search(
         self,
-        query: str,
+        query: str = "",
         *,
         kind: str = "all",  # all | speech | danmaku | super_chat
         limit: int = 20,
+        streamer: str = "",
     ) -> List[Dict[str, Any]]:
-        """Case-insensitive substring search across the entire buffered session."""
-        needle = (query or "").strip().lower()
-        if not needle:
-            return []
+        """Case-insensitive substring search (empty query lists all matching entries of `kind`)."""
         if kind not in {"all", "speech", "danmaku", "super_chat"}:
             raise ValueError(f"invalid kind: {kind} (expected all|speech|danmaku|super_chat)")
         if limit < 1:
             raise ValueError("limit must be >= 1")
         limit = min(int(limit), 100)
-        all_entries = self._collect_entries(window_sec=0.0)
+        needle = (query or "").strip().lower()
+        all_entries = self._collect_entries(window_sec=0.0, streamer=streamer)
         hits: List[Dict[str, Any]] = []
         for entry in all_entries:
             if kind == "speech" and entry["kind"] != "speech":
@@ -270,9 +284,11 @@ class RoomContext:
                 continue
             if kind == "super_chat" and entry["kind"] != "super_chat":
                 continue
-            haystack = f"{entry['uname']} {entry['text']}".lower()
-            if needle in haystack:
-                hits.append(entry)
+            if needle:
+                haystack = f"{entry.get('sender', '')} {entry['text']}".lower()
+                if needle not in haystack:
+                    continue
+            hits.append(entry)
         return hits[-limit:]
 
     # ---------------------------------------------------------- Persistence
@@ -286,24 +302,37 @@ class RoomContext:
         uname: str = "",
         alias: str = "",
         area_name: str = "",
+        final: bool = True,
     ) -> dict:
         now = time.time()
+        observed_sec = round(max(0.0, now - self.started_at), 1)
         return {
             "room_id": room_id,
+            "state": "ended" if final else "live",
+            "final": bool(final),
             "uname": uname,
             "alias": alias,
             "title": title,
             "area_name": area_name,
             "live_time": live_time,
             "started_at": self.started_at,
-            "ended_at": now,
-            "duration_sec": round(max(0.0, now - self.started_at), 1),
+            "updated_at": now,
+            "ended_at": now if final else None,
+            "observed_sec": observed_sec,
+            "duration_sec": observed_sec,
             "transcript": [
                 {"ts": l.ts, "text": l.text, "duration": l.duration, "skipped": l.skipped}
                 for l in self.transcript
             ],
             "danmaku": [
-                {"ts": l.ts, "uname": l.uname, "text": l.text, "uid": l.uid, "kind": l.kind}
+                {
+                    "ts": l.ts,
+                    "uname": l.uname,
+                    "text": l.text,
+                    "uid": l.uid,
+                    "kind": l.kind,
+                    **({"reply_mid": l.reply_mid} if l.reply_mid else {}),
+                }
                 for l in self.danmaku
             ],
             "super_chats": [
@@ -342,10 +371,11 @@ class RoomContext:
                 kind = str(item.get("kind") or "danmaku")
                 line = DanmakuLine(
                     ts=float(item["ts"]),
-                    uname=str(item.get("uname") or ""),
+                    uname=str(item.get("uname") or item.get("sender") or ""),
                     text=str(item["text"]),
-                    uid=int(item.get("uid") or 0),
+                    uid=int(item.get("uid") or item.get("sender_uid") or 0),
                     kind=kind,
+                    reply_mid=int(item.get("reply_mid") or 0),
                 )
                 if kind == "super_chat":
                     self.super_chats.append(line)
@@ -359,9 +389,9 @@ class RoomContext:
                 self.super_chats.append(
                     DanmakuLine(
                         ts=float(item["ts"]),
-                        uname=str(item.get("uname") or ""),
+                        uname=str(item.get("uname") or item.get("sender") or ""),
                         text=str(item["text"]),
-                        uid=int(item.get("uid") or 0),
+                        uid=int(item.get("uid") or item.get("sender_uid") or 0),
                         kind="super_chat",
                     )
                 )

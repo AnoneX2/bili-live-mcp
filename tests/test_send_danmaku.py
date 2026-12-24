@@ -177,6 +177,11 @@ async def test_account_identity_and_viewer_uid_exposed(tmp_path):
 
     ctx = RoomContext(cfg)
     ctx.add_danmaku("观众甲", "你好", ts=1000.0, uid=55555, reply_mid=123456)
-    tl = ctx.query_timeline(window_sec=0.0, now=1010.0)
-    assert tl["items"][0]["uid"] == 55555
-    assert tl["items"][0]["reply_mid"] == 123456
+    tl_text = ctx.query_timeline(window_sec=0.0, now=1010.0)
+    assert "观众甲(uid:55555)" in tl_text["timeline_text"]
+    assert "items" not in tl_text
+
+    tl_json = ctx.query_timeline(window_sec=0.0, now=1010.0, output_format="json")
+    assert tl_json["items"][0]["sender"] == "观众甲"
+    assert tl_json["items"][0]["sender_uid"] == 55555
+    assert tl_json["items"][0]["reply_mid"] == 123456
