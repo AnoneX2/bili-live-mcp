@@ -218,7 +218,7 @@ class RoomObserver:
             **timeline,
         }
 
-    async def grab_frame(self, *, fresh: bool = False, timeout: float = 25.0) -> Optional[Frame]:
+    async def grab_frame(self, *, fresh: bool = False, timeout: float = 10.0) -> Optional[Frame]:
         self.touch()
         grabber = self._grabber
         if grabber is None:
@@ -227,12 +227,24 @@ class RoomObserver:
             cached = grabber.latest_fresh()
             if cached is not None:
                 return cached
-        async with self._frame_lock:
+        deadline = time.monotonic() + max(1.0, float(timeout))
+        try:
+            await asyncio.wait_for(self._frame_lock.acquire(), timeout=max(1.0, float(timeout)))
+        except asyncio.TimeoutError:
+            logger.warning("[%s] 抓帧等待锁超时(%.1fs)", self.label, timeout)
+            return None
+        try:
             if not fresh:
                 cached = grabber.latest_fresh()
                 if cached is not None:
                     return cached
-            return await grabber.grab(timeout=timeout)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.5:
+                logger.warning("[%s] 抓帧剩余超时不足，放弃本次抓帧", self.label)
+                return None
+            return await grabber.grab(timeout=remaining)
+        finally:
+            self._frame_lock.release()
 
     def search_history(
         self,
@@ -315,6 +327,7 @@ class RoomObserver:
         # Ensure ASR model is ready before starting stream loop
         await self._asr.load()
 
+        offline_hint = asyncio.Event()
         audio_resolver = StreamResolver(
             self._api,
             self._cfg,
@@ -323,6 +336,7 @@ class RoomObserver:
             role="纯音频",
             audio_only=True,
             allow_fallback=self._cfg.stream.audio_only_fallback,
+            on_offline_hint=offline_hint.set,
         )
         frame_resolver = StreamResolver(
             self._api,
@@ -330,6 +344,7 @@ class RoomObserver:
             self.room_id,
             qn=self._cfg.stream.qn,
             role="抓帧",
+            on_offline_hint=offline_hint.set,
         )
         grabber = FrameGrabber(
             self._cfg,
@@ -383,7 +398,7 @@ class RoomObserver:
             asyncio.create_task(self._danmaku_loop(hub, ctx, internal_stop), name="danmaku"),
             asyncio.create_task(
                 self._monitor(
-                    audio_resolver, frame_resolver, grabber, puller, hub, internal_stop
+                    audio_resolver, frame_resolver, grabber, puller, hub, internal_stop, offline_hint
                 ),
                 name="monitor",
             ),
@@ -698,17 +713,65 @@ class RoomObserver:
         puller: AudioPuller,
         hub: DanmakuHub,
         stop: asyncio.Event,
+        offline_hint: Optional[asyncio.Event] = None,
     ) -> None:
         last_live_check = 0.0
         last_audio_recovery = 0.0
         while not stop.is_set():
-            try:
-                await asyncio.wait_for(stop.wait(), timeout=30.0)
-                break
-            except asyncio.TimeoutError:
-                pass
+            hint_fired = False
+            if offline_hint is not None:
+                stop_wait = asyncio.create_task(stop.wait())
+                hint_wait = asyncio.create_task(offline_hint.wait())
+                done, pending = await asyncio.wait(
+                    {stop_wait, hint_wait},
+                    timeout=30.0,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for p in pending:
+                    p.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                if stop.is_set():
+                    break
+                if hint_wait in done and offline_hint.is_set():
+                    offline_hint.clear()
+                    hint_fired = True
+            else:
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=30.0)
+                    break
+                except asyncio.TimeoutError:
+                    pass
 
             now = time.time()
+            # Fast-path offline check when playurl returned code=-2 ("未开播")
+            should_check_live = (
+                (hint_fired and (now - last_live_check >= 10.0))
+                or (now - last_live_check > LIVE_CHECK_SEC)
+            )
+            if should_check_live:
+                last_live_check = now
+                try:
+                    info = await self._api.room_info(self.room_id)
+                except BiliAPIError as exc:
+                    logger.warning("[%s] 状态检查失败（保留本场上下文）: %s", self.label, exc)
+                else:
+                    self.title = info.title or self.title
+                    self.online = int(info.online or self.online)
+                    self.area_name = info.area_name or self.area_name
+                    if info.live_status in OFFLINE_STATUSES:
+                        if await self._confirm_offline():
+                            logger.info("[%s] 主播已下播（live_status=%s）", self.label, info.live_status)
+                            stop.set()
+                            break
+                    elif self._live_time and info.live_time and info.live_time != self._live_time:
+                        logger.info(
+                            "[%s] 检测到新的一场直播（%s -> %s），结束本场以重置上下文",
+                            self.label, self._live_time, info.live_time,
+                        )
+                        stop.set()
+                        break
+
             stall = self._cfg.stream.stall_timeout_sec
             silence_sec = now - puller.last_data_ts if puller.last_data_ts else 0.0
             never_connected = not puller.last_data_ts and puller.restarts >= 3
@@ -740,29 +803,6 @@ class RoomObserver:
                     await hub.start(self.room_id)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("[%s] 重启弹幕失败: %s", self.label, exc)
-
-            if now - last_live_check > LIVE_CHECK_SEC:
-                last_live_check = now
-                try:
-                    info = await self._api.room_info(self.room_id)
-                except BiliAPIError as exc:
-                    logger.warning("[%s] 状态检查失败（保留本场上下文）: %s", self.label, exc)
-                else:
-                    self.title = info.title or self.title
-                    self.online = int(info.online or self.online)
-                    self.area_name = info.area_name or self.area_name
-                    if info.live_status in OFFLINE_STATUSES:
-                        if await self._confirm_offline():
-                            logger.info("[%s] 主播已下播（live_status=%s）", self.label, info.live_status)
-                            stop.set()
-                            break
-                    elif self._live_time and info.live_time and info.live_time != self._live_time:
-                        logger.info(
-                            "[%s] 检测到新的一场直播（%s -> %s），结束本场以重置上下文",
-                            self.label, self._live_time, info.live_time,
-                        )
-                        stop.set()
-                        break
 
             if now - self._last_status_log > STATUS_LOG_SEC:
                 self._last_status_log = now

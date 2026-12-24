@@ -56,6 +56,15 @@ def _json_text(payload: Any) -> str:
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
+def _log_tool_done(tool: str, started: float, *, ok: bool = True, **fields: Any) -> None:
+    elapsed_ms = (time.perf_counter() - started) * 1000.0
+    extra = " ".join(f"{k}={v}" for k, v in fields.items() if v is not None and v != "")
+    if extra:
+        logger.info("MCP tool=%s ok=%s elapsed_ms=%.1f %s", tool, ok, elapsed_ms, extra)
+    else:
+        logger.info("MCP tool=%s ok=%s elapsed_ms=%.1f", tool, ok, elapsed_ms)
+
+
 # ---------------------------------------------------------------- Parameter Validation (F-06)
 
 
@@ -291,12 +300,16 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
         ),
     )
     async def get_room_info(room_id: int) -> str:
+        t0 = time.perf_counter()
         try:
             rid = _validate_room_id(room_id, required=True)
             info = await manager.get_room_info(rid)
+            _log_tool_done("get_room_info", t0, ok=True, room_id=info.get("room_id"), live=info.get("is_live"))
             return _json_text(info)
         except Exception as exc:  # noqa: BLE001
-            return _json_text(_error_payload("get_room_info", exc, room_id=room_id))
+            err = _error_payload("get_room_info", exc, room_id=room_id)
+            _log_tool_done("get_room_info", t0, ok=False, room_id=room_id, error=err.get("error_code"))
+            return _json_text(err)
 
     @mcp.tool(
         name="watch_room",
@@ -313,6 +326,7 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
         asr_mode: str = "",
         enable_periodic_frame: Optional[bool] = None,
     ) -> str:
+        t0 = time.perf_counter()
         try:
             rid = _validate_room_id(room_id, required=True)
             clean_alias = (alias or "").strip()[:64]
@@ -323,9 +337,12 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
                 asr_mode=mode,
                 enable_periodic_frame=enable_periodic_frame,
             )
+            _log_tool_done("watch_room", t0, ok=True, room_id=result["room"].get("room_id"), state=result["room"].get("state"))
             return _json_text(result)
         except Exception as exc:  # noqa: BLE001
-            return _json_text(_error_payload("watch_room", exc, room_id=room_id))
+            err = _error_payload("watch_room", exc, room_id=room_id)
+            _log_tool_done("watch_room", t0, ok=False, room_id=room_id, error=err.get("error_code"))
+            return _json_text(err)
 
     @mcp.tool(
         name="unwatch_room",
@@ -335,12 +352,16 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
         ),
     )
     async def unwatch_room(room_id: int) -> str:
+        t0 = time.perf_counter()
         try:
             rid = _validate_room_id(room_id, required=True)
             result = await manager.unwatch_room(rid)
+            _log_tool_done("unwatch_room", t0, ok=True, room_id=rid, stopped=result.get("stopped"))
             return _json_text(result)
         except Exception as exc:  # noqa: BLE001
-            return _json_text(_error_payload("unwatch_room", exc, room_id=room_id))
+            err = _error_payload("unwatch_room", exc, room_id=room_id)
+            _log_tool_done("unwatch_room", t0, ok=False, room_id=room_id, error=err.get("error_code"))
+            return _json_text(err)
 
     @mcp.tool(
         name="list_watched_rooms",
@@ -378,6 +399,7 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
         fresh_frame: bool = False,
         format: str = "text",
     ) -> List[TextContent | ImageContent]:
+        t0 = time.perf_counter()
         try:
             rid = _validate_room_id(room_id, required=True)
             w_sec = _validate_bounded_float("window_sec", window_sec, min_val=0.0, max_val=MAX_WINDOW_SEC)
@@ -397,12 +419,20 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
             )
             snapshot["account"] = manager.account_info()
         except Exception as exc:  # noqa: BLE001
-            return [TextContent(type="text", text=_json_text(_error_payload("get_live_snapshot", exc, room_id=room_id)))]
+            err = _error_payload("get_live_snapshot", exc, room_id=room_id)
+            _log_tool_done("get_live_snapshot", t0, ok=False, room_id=room_id, error=err.get("error_code"))
+            return [TextContent(type="text", text=_json_text(err))]
 
         contents: List[TextContent | ImageContent] = []
         if include_frame:
             try:
-                frame, meta = await manager.get_frame(rid, fresh=fresh_frame)
+                frame, meta = await asyncio.wait_for(
+                    manager.get_frame(rid, fresh=fresh_frame, timeout=10.0),
+                    timeout=12.0,
+                )
+            except asyncio.TimeoutError:
+                logger.warning("get_live_snapshot(%s) frame capture timed out (12s)", rid)
+                frame, meta = None, {"error": "frame capture timed out"}
             except Exception as exc:  # noqa: BLE001
                 logger.warning("get_live_snapshot(%s) frame capture failed: %s", rid, exc)
                 frame, meta = None, {"error": "frame capture failed"}
@@ -425,6 +455,15 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
                 snapshot["frame"] = {"available": False, "reason": meta.get("error", "unavailable")}
 
         contents.insert(0, TextContent(type="text", text=_json_text(snapshot)))
+        _log_tool_done(
+            "get_live_snapshot",
+            t0,
+            ok=True,
+            room_id=snapshot["room"]["room_id"],
+            state=snapshot["room"]["state"],
+            returned=snapshot["counts"]["returned"],
+            frame=include_frame,
+        )
         return contents
 
     @mcp.tool(
@@ -440,16 +479,26 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
         fresh: bool = True,
         return_format: str = "image",
     ) -> List[TextContent | ImageContent]:
+        t0 = time.perf_counter()
         try:
             rid = _validate_room_id(room_id, required=True)
             fmt = (return_format or "image").strip().lower()
             if fmt not in {"image", "file", "base64"}:
                 raise ValueError(f"invalid return_format: {return_format} (expected image|file|base64)")
-            frame, meta = await manager.get_frame(rid, fresh=fresh)
+            try:
+                frame, meta = await asyncio.wait_for(
+                    manager.get_frame(rid, fresh=fresh, timeout=10.0),
+                    timeout=12.0,
+                )
+            except asyncio.TimeoutError:
+                frame, meta = None, {"room_id": rid, "error": "frame capture timed out"}
         except Exception as exc:  # noqa: BLE001
-            return [TextContent(type="text", text=_json_text(_error_payload("get_live_frame", exc, room_id=room_id)))]
+            err = _error_payload("get_live_frame", exc, room_id=room_id)
+            _log_tool_done("get_live_frame", t0, ok=False, room_id=room_id, error=err.get("error_code"))
+            return [TextContent(type="text", text=_json_text(err))]
 
         if frame is None:
+            _log_tool_done("get_live_frame", t0, ok=False, room_id=rid, error=meta.get("error"))
             return [TextContent(type="text", text=_json_text(meta))]
 
         meta["captured_at"] = format_timestamp(frame.ts, "%Y-%m-%d %H:%M:%S")
@@ -459,14 +508,17 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
             out_path = out_dir / f"{meta['room_id']}-latest.jpg"
             await asyncio.to_thread(out_path.write_bytes, frame.jpeg)
             meta["file_path"] = str(out_path)
+            _log_tool_done("get_live_frame", t0, ok=True, room_id=meta["room_id"], fmt="file", bytes=len(frame.jpeg))
             return [TextContent(type="text", text=_json_text(meta))]
 
         b64 = base64.b64encode(frame.jpeg).decode("ascii")
         if fmt == "base64":
             meta["mime_type"] = "image/jpeg"
             meta["jpeg_base64"] = b64
+            _log_tool_done("get_live_frame", t0, ok=True, room_id=meta["room_id"], fmt="base64", bytes=len(frame.jpeg))
             return [TextContent(type="text", text=_json_text(meta))]
 
+        _log_tool_done("get_live_frame", t0, ok=True, room_id=meta["room_id"], fmt="image", bytes=len(frame.jpeg))
         return [
             TextContent(type="text", text=_json_text(meta)),
             ImageContent(type="image", data=b64, mimeType="image/jpeg"),
@@ -488,15 +540,19 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
         message: str,
         reply_mid: int = 0,
     ) -> str:
+        t0 = time.perf_counter()
         try:
             rid = _validate_room_id(room_id, required=True)
             rmid = int(reply_mid)
             if rmid < 0:
                 raise ValueError("reply_mid must be >= 0")
             res = await manager.send_danmaku(rid, message, reply_mid=rmid)
+            _log_tool_done("send_danmaku", t0, ok=bool(res.get("ok")), room_id=res.get("room_id"), error=res.get("error_code"))
             return _json_text(res)
         except Exception as exc:  # noqa: BLE001
-            return _json_text(_error_payload("send_danmaku", exc, room_id=room_id))
+            err = _error_payload("send_danmaku", exc, room_id=room_id)
+            _log_tool_done("send_danmaku", t0, ok=False, room_id=room_id, error=err.get("error_code"))
+            return _json_text(err)
 
     @mcp.tool(
         name="search_live_history",
@@ -515,6 +571,7 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
         limit: int = 20,
         order: str = "desc",
     ) -> str:
+        t0 = time.perf_counter()
         try:
             rid = _validate_room_id(room_id, required=True)
             lim = _validate_bounded_int("limit", limit, min_val=1, max_val=MAX_LIMIT_CEILING)
@@ -524,9 +581,12 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
             if ord_val not in {"desc", "asc"}:
                 raise ValueError(f"invalid order: {order} (expected desc|asc)")
             res = manager.search_history(rid, query, kind=kind, limit=lim, order=ord_val)
+            _log_tool_done("search_live_history", t0, ok=True, room_id=res.get("room_id"), count=res.get("count"))
             return _json_text(res)
         except Exception as exc:  # noqa: BLE001
-            return _json_text(_error_payload("search_live_history", exc, room_id=room_id))
+            err = _error_payload("search_live_history", exc, room_id=room_id)
+            _log_tool_done("search_live_history", t0, ok=False, room_id=room_id, error=err.get("error_code"))
+            return _json_text(err)
 
     # ---------------------------------------------------------------- Archived Session History Tools
 
@@ -546,6 +606,7 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
         days: int = 7,
         limit: int = 20,
     ) -> str:
+        t0 = time.perf_counter()
         try:
             rid = _validate_room_id(room_id, required=False)
             d = _validate_bounded_int("days", days, min_val=0, max_val=MAX_DAYS)
@@ -559,9 +620,12 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
                 limit=lim,
                 active_session_ids=active_ids,
             )
+            _log_tool_done("list_sessions", t0, ok=True, count=len(sessions))
             return _json_text({"count": len(sessions), "sessions": sessions})
         except Exception as exc:  # noqa: BLE001
-            return _json_text(_error_payload("list_sessions", exc))
+            err = _error_payload("list_sessions", exc)
+            _log_tool_done("list_sessions", t0, ok=False, error=err.get("error_code"))
+            return _json_text(err)
 
     @mcp.tool(
         name="get_session_timeline",
@@ -584,6 +648,7 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
         max_danmaku: int = 80,
         format: str = "text",
     ) -> str:
+        t0 = time.perf_counter()
         try:
             s_min = _validate_bounded_float("start_min", start_min, min_val=0.0, max_val=MAX_START_MIN)
             d_min = _validate_bounded_float("duration_min", duration_min, min_val=0.0, max_val=MAX_DURATION_MIN)
@@ -607,9 +672,12 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
                 output_format=fmt,
                 active_session_ids=active_ids,
             )
+            _log_tool_done("get_session_timeline", t0, ok=True, session_id=session_id, returned=res["counts"]["returned"])
             return _json_text(res)
         except Exception as exc:  # noqa: BLE001
-            return _json_text(_error_payload("get_session_timeline", exc, session_id=session_id))
+            err = _error_payload("get_session_timeline", exc, session_id=session_id)
+            _log_tool_done("get_session_timeline", t0, ok=False, session_id=session_id, error=err.get("error_code"))
+            return _json_text(err)
 
     @mcp.tool(
         name="search_sessions",
@@ -631,6 +699,7 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
         limit: int = 30,
         order: str = "desc",
     ) -> str:
+        t0 = time.perf_counter()
         try:
             rid = _validate_room_id(room_id, required=False)
             d = _validate_bounded_int("days", days, min_val=0, max_val=MAX_DAYS)
@@ -650,9 +719,12 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
                 order=ord_val,
                 active_session_ids=active_ids,
             )
+            _log_tool_done("search_sessions", t0, ok=True, count=res.get("count"))
             return _json_text(res)
         except Exception as exc:  # noqa: BLE001
-            return _json_text(_error_payload("search_sessions", exc, query=query))
+            err = _error_payload("search_sessions", exc, query=query)
+            _log_tool_done("search_sessions", t0, ok=False, error=err.get("error_code"))
+            return _json_text(err)
 
     # ---------------------------------------------------------------- Resources
 

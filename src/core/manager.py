@@ -318,7 +318,7 @@ class RoomManager:
         room_id: int,
         *,
         fresh: bool = True,
-        timeout: float = 25.0,
+        timeout: float = 10.0,
     ) -> Tuple[Optional[Frame], Dict[str, Any]]:
         """Grab a live frame. Works for both watched rooms and ad-hoc unwatched live rooms."""
         rid = int(room_id)

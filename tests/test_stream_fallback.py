@@ -46,3 +46,30 @@ async def test_audio_resolver_raises_without_fallback():
 
     with pytest.raises(BiliAPIError):
         await resolver.get()
+
+
+@pytest.mark.asyncio
+async def test_audio_resolver_code_minus_2_fires_offline_hint_without_fallback():
+    cfg = Config()
+    hints = []
+    web = StreamCandidate("http_hls", "fmp4", "avc", "https://cdn1.example/live.m3u8", qn=80)
+    api = _FakeAPI(
+        audio_error=BiliAPIError(-2, "未开播或没有可用的播放地址"),
+        web_candidates=[web],
+    )
+    resolver = StreamResolver(
+        api,
+        cfg,
+        1001,
+        qn=80,
+        audio_only=True,
+        allow_fallback=True,
+        on_offline_hint=lambda: hints.append(True),
+    )
+
+    with pytest.raises(BiliAPIError) as exc_info:
+        await resolver.get()
+    assert exc_info.value.code == -2
+    assert hints == [True]
+    # Must NOT wastefully call web stream when Bilibili explicitly returned offline (-2)
+    assert api.calls == [(1001, 80, True)]

@@ -70,7 +70,7 @@ class FrameGrabber:
         self.failures = 0
         self.successes = 0
 
-    async def grab(self, timeout: float = 25.0) -> Optional[Frame]:
+    async def grab(self, timeout: float = 10.0) -> Optional[Frame]:
         try:
             url = await self._url_provider()
         except Exception as exc:  # noqa: BLE001
@@ -78,8 +78,10 @@ class FrameGrabber:
             logger.warning("room=%s 抓帧取流失败: %s", self._room_id, exc)
             return None
 
+        rw_timeout_us = str(int(max(3.0, float(timeout)) * 1_000_000))
         args = [
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-rw_timeout", rw_timeout_us,
             "-user_agent", self._cfg.bili.user_agent,
             "-headers", "Referer: https://live.bilibili.com/\r\n",
             "-i", url,

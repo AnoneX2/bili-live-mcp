@@ -8,7 +8,7 @@ HLS 的分片更小、起播更快，适合「持续听 + 偶尔抓帧」；FLV 
 from __future__ import annotations
 
 import time
-from typing import Dict, Iterable, List, Optional
+from typing import Callable, Dict, Iterable, List, Optional
 from urllib.parse import urlparse
 
 from ..bili.api import BiliAPI, BiliAPIError, StreamCandidate
@@ -84,6 +84,7 @@ class StreamResolver:
     def __init__(
         self, api: BiliAPI, cfg: Config, room_id: int, *, qn: Optional[int] = None,
         role: str = "stream", audio_only: bool = False, allow_fallback: bool = False,
+        on_offline_hint: Optional[Callable[[], None]] = None,
     ):
         self._api = api
         self._cfg = cfg
@@ -92,6 +93,7 @@ class StreamResolver:
         self._qn = int(qn if qn is not None else cfg.stream.qn)
         self._audio_only = bool(audio_only)
         self._allow_fallback = bool(allow_fallback)
+        self._on_offline_hint = on_offline_hint
         self._using_fallback = False
         self._current: Optional[StreamCandidate] = None
         self._resolved_at: float = 0.0
@@ -147,6 +149,14 @@ class StreamResolver:
                        self._room_id, int(ttl // 60), host)
         self.invalidate()
 
+    def _notify_offline_hint(self) -> None:
+        if self._on_offline_hint is None:
+            return
+        try:
+            self._on_offline_hint()
+        except Exception:  # noqa: BLE001
+            pass
+
     async def get(self, force: bool = False) -> StreamCandidate:
         if not force and not self.is_stale():
             return self._current  # type: ignore[return-value]
@@ -157,6 +167,9 @@ class StreamResolver:
                     self._room_id, qn=self._qn, audio_only=True
                 )
             except BiliAPIError as exc:
+                if exc.code == -2:
+                    self._notify_offline_hint()
+                    raise
                 if not self._allow_fallback:
                     raise
                 logger.warning(
@@ -169,12 +182,22 @@ class StreamResolver:
                     "room=%s 未拿到纯音频 ptype=1 候选，回退到普通直播流(ffmpeg -vn)",
                     self._room_id,
                 )
-                candidates = await self._api.playurl(self._room_id, qn=self._qn, audio_only=False)
+                try:
+                    candidates = await self._api.playurl(self._room_id, qn=self._qn, audio_only=False)
+                except BiliAPIError as exc:
+                    if exc.code == -2:
+                        self._notify_offline_hint()
+                    raise
                 self._using_fallback = True
             else:
                 self._using_fallback = False
         else:
-            candidates = await self._api.playurl(self._room_id, qn=self._qn)
+            try:
+                candidates = await self._api.playurl(self._room_id, qn=self._qn)
+            except BiliAPIError as exc:
+                if exc.code == -2:
+                    self._notify_offline_hint()
+                raise
         avoid = self._live_avoid()
         all_hosts_avoided = bool(candidates) and all(host_of(c.url) in avoid for c in candidates)
         best = pick_best(
@@ -186,6 +209,7 @@ class StreamResolver:
             # currently returned CDN fails we don't repeatedly pick the same one.
             self._fallback_cursor += 1
         if best is None:
+            self._notify_offline_hint()
             raise BiliAPIError(-2, "没有可用的播放地址")
         self._current = best
         self._resolved_at = time.time()

@@ -302,6 +302,18 @@ async def test_f04_frame_grabber_cleans_up_ffmpeg_on_cancel_timeout_and_error(mo
     monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(side_effect=FileNotFoundError("no ffmpeg")))
     assert await grabber.grab(timeout=5.0) is None
 
+    # 5. Verify -rw_timeout is passed to ffmpeg
+    captured_args = []
+
+    async def _capture_exec(*args, **kwargs):
+        captured_args.extend(args)
+        return _FakeSubprocess(hang=False)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _capture_exec)
+    await grabber.grab(timeout=10.0)
+    assert "-rw_timeout" in captured_args
+    assert captured_args[captured_args.index("-rw_timeout") + 1] == "10000000"
+
 
 # ---------------------------------------------------------------- F-05: Strict kind="danmaku" filtering
 
