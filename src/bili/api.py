@@ -30,12 +30,15 @@ PLAYURL_URL = "https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlay
 AUDIO_PLAYURL_URL = "https://api.live.bilibili.com/xlive/app-room/v2/index/getRoomPlayInfo"
 DANMAKU_HISTORY_URL = "https://api.live.bilibili.com/xlive/web-room/v1/dM/gethistory"
 DANMAKU_INFO_URL = "https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo"
+SEND_MSG_URL = "https://api.live.bilibili.com/msg/send"
 ROOM_STATUS_URL = "https://api.live.bilibili.com/room/v1/Room/get_status_info_by_uids"
 ANCHOR_INFO_URL = "https://api.live.bilibili.com/live_user/v1/UserInfo/get_anchor_in_room"
 
 # 需要退避的错误码
 RISK_CODES = {-352, -412, -509}
 AUTH_CODES = {-101, -111}
+MUTED_CODES = {1003}
+RATE_LIMIT_CODES = {10030, 10031}
 
 
 class BiliAPIError(RuntimeError):
@@ -86,11 +89,46 @@ class StreamCandidate:
 
 
 @dataclass
+class SendResult:
+    ok: bool
+    error_code: str = ""
+    retryable: bool = False
+    bili_code: int = 0
+    bili_message: str = ""
+    raw: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
 class HistoryDanmaku:
     uid: int
     uname: str
     text: str
     ts: float
+
+
+def classify_send_error(code: int, message: str) -> tuple[str, bool]:
+    """Map Bilibili /msg/send error codes & messages to stable (error_code, retryable)."""
+    msg = (message or "").strip()
+    low = msg.lower()
+    if code in AUTH_CODES:
+        return "not_logged_in", False
+    if code in RISK_CODES:
+        return "risk_control", False
+    if code in MUTED_CODES or "禁言" in msg:
+        return "room_muted", False
+    if msg == "k":
+        return "word_blocked_anchor", False
+    if msg == "f":
+        return "word_blocked_platform", False
+    if any(token in msg for token in ("长度", "字数", "过长", "超出限制")):
+        return "message_too_long", False
+    if code in RATE_LIMIT_CODES or any(
+        token in low for token in ("msg in 1s", "msg repeat", "频率", "太快", "重复")
+    ):
+        return "rate_limited", True
+    if code == -1:
+        return "network_error", True
+    return "send_rejected", False
 
 
 def _parse_expires(url: str) -> float:
@@ -356,3 +394,74 @@ class BiliAPI:
             DANMAKU_INFO_URL, {"id": room_id, "type": 0}, need_wbi=True
         )
         return data.get("data") or {}
+
+    # ------------------------------------------------------------ 发送弹幕
+
+    @staticmethod
+    def _csrf(session: aiohttp.ClientSession) -> str:
+        morsel = session.cookie_jar.filter_cookies(
+            yarl.URL("https://live.bilibili.com/")
+        ).get("bili_jct")
+        return morsel.value if morsel else ""
+
+    async def send_danmaku(
+        self, room_id: int, message: str, reply_mid: Optional[int] = None
+    ) -> SendResult:
+        """Send raw message as-is to Bilibili /msg/send (supports optional reply_mid)."""
+        csrf = self._csrf(self._session)
+        if not csrf:
+            return SendResult(
+                ok=False,
+                error_code="not_logged_in",
+                retryable=False,
+                bili_code=-101,
+                bili_message="missing bili_jct cookie (not logged in)",
+            )
+
+        payload: Dict[str, Any] = {
+            "bubble": 0,
+            "msg": message,
+            "color": 16777215,
+            "mode": 1,
+            "fontsize": 25,
+            "rnd": int(time.time()),
+            "roomid": room_id,
+            "csrf": csrf,
+            "csrf_token": csrf,
+        }
+        if reply_mid and int(reply_mid) > 0:
+            payload.update(
+                {
+                    "room_type": 0,
+                    "jumpfrom": 0,
+                    "reply_mid": int(reply_mid),
+                    "reply_attr": 0,
+                    "statistics": '{"appId":100,"platform":5}',
+                }
+            )
+        try:
+            data = await self._post(SEND_MSG_URL, payload)
+        except BiliAPIError as exc:
+            err_code, retryable = classify_send_error(exc.code, exc.message)
+            # Do not leak internal network exception strings to clients for network_error
+            safe_msg = "network/timeout error" if err_code == "network_error" else exc.message
+            return SendResult(
+                ok=False,
+                error_code=err_code,
+                retryable=retryable,
+                bili_code=exc.code,
+                bili_message=safe_msg,
+            )
+
+        msg = str(data.get("message") or data.get("msg") or "").strip()
+        if msg:
+            err_code, retryable = classify_send_error(int(data.get("code") or 0), msg)
+            return SendResult(
+                ok=False,
+                error_code=err_code,
+                retryable=retryable,
+                bili_code=int(data.get("code") or 0),
+                bili_message=msg,
+                raw=data,
+            )
+        return SendResult(ok=True, bili_code=0, bili_message="", raw=data)

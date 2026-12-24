@@ -39,11 +39,13 @@ MAX_START_MIN = 1_440.0
 MAX_DAYS = 3_650
 
 SERVER_INSTRUCTIONS = (
-    "Read-only Bilibili live stream perception server. "
+    "Bilibili live stream perception and danmaku interaction server. "
     "For LIVE streams: use get_room_info to check status, watch_room to begin background ASR + danmaku collection, "
-    "get_live_snapshot to fetch merged speech/danmaku timeline (pass since_ts for incremental polling; "
-    "set include_frame=true only if you support image inputs), get_live_frame to grab a frame on demand, "
-    "search_live_history to search the current live session, and unwatch_room when done. "
+    "get_live_snapshot to fetch merged speech/danmaku timeline (includes your own account uname/uid and viewer uids; "
+    "pass since_ts for incremental polling; set include_frame=true only if you support image inputs), "
+    "get_live_frame to grab a frame on demand, send_danmaku to send normal or reply_mid danmaku "
+    "(respect retryable=false errors and do not retry blindly), search_live_history to search the current live session, "
+    "and unwatch_room when done. "
     "For PAST / OFFLINE streams (e.g. 'what happened last night?'): use list_sessions to find archived session_ids, "
     "get_session_timeline to read chronological time slices (default speech + SuperChats, pass next_start_min/next_after_ts to page), "
     "and search_sessions to jump directly to matching moments across past sessions."
@@ -344,12 +346,13 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
         name="list_watched_rooms",
         description=(
             "List all currently watched Bilibili live rooms with live status, streamer/title, "
-            "audio/danmaku health, buffered counts, and resource limits."
+            "audio/danmaku health, buffered counts, resource limits, and the current Bilibili account (uname/uid)."
         ),
     )
     async def list_watched_rooms() -> str:
         return _json_text(
             {
+                "account": manager.account_info(),
                 "max_concurrent_rooms": cfg.app.max_concurrent_rooms,
                 "rooms": manager.list_rooms(),
             }
@@ -386,6 +389,7 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
                 max_danmaku=m_dm,
                 max_chars=m_ch,
             )
+            snapshot["account"] = manager.account_info()
         except Exception as exc:  # noqa: BLE001
             return [TextContent(type="text", text=_json_text(_error_payload("get_live_snapshot", exc, room_id=room_id)))]
 
@@ -461,6 +465,32 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
             TextContent(type="text", text=_json_text(meta)),
             ImageContent(type="image", data=b64, mimeType="image/jpeg"),
         ]
+
+    @mcp.tool(
+        name="send_danmaku",
+        description=(
+            "Send a danmaku message to a Bilibili live room (requires server login via data/cookies.json). "
+            "Supports normal danmaku (reply_mid=0) or replying to a specific viewer by passing their uid as reply_mid "
+            "(available in get_live_snapshot items). Note: Bilibili's normal danmaku length limit is typically ~30 characters "
+            "(varies by account/medal), and single-line text is recommended. "
+            "Always inspect 'ok', 'error_code', and 'retryable' in the response; do NOT retry when retryable is false "
+            "(e.g. room_muted, word_blocked_anchor, word_blocked_platform, message_too_long, not_logged_in, risk_control)."
+        ),
+    )
+    async def send_danmaku(
+        room_id: int,
+        message: str,
+        reply_mid: int = 0,
+    ) -> str:
+        try:
+            rid = _validate_room_id(room_id, required=True)
+            rmid = int(reply_mid)
+            if rmid < 0:
+                raise ValueError("reply_mid must be >= 0")
+            res = await manager.send_danmaku(rid, message, reply_mid=rmid)
+            return _json_text(res)
+        except Exception as exc:  # noqa: BLE001
+            return _json_text(_error_payload("send_danmaku", exc, room_id=room_id))
 
     @mcp.tool(
         name="search_live_history",

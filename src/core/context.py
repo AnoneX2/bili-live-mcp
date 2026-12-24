@@ -28,6 +28,7 @@ class DanmakuLine:
     text: str
     uid: int = 0
     kind: str = "danmaku"  # danmaku | super_chat
+    reply_mid: int = 0
 
 
 _ONE_LINE_WS = re.compile(r"\s+")
@@ -76,9 +77,12 @@ class RoomContext:
         ts: Optional[float] = None,
         uid: int = 0,
         kind: str = "danmaku",
+        reply_mid: int = 0,
     ) -> None:
         ts = ts or time.time()
-        line = DanmakuLine(ts=ts, uname=uname, text=text, uid=uid, kind=kind)
+        line = DanmakuLine(
+            ts=ts, uname=uname, text=text, uid=uid, kind=kind, reply_mid=int(reply_mid or 0)
+        )
         if kind == "super_chat":
             self.super_chats.append(line)
         else:
@@ -151,15 +155,17 @@ class RoomContext:
             if not clean_text:
                 continue
             kind = "super_chat" if dm.kind == "super_chat" else "danmaku"
-            entries.append(
-                {
-                    "ts": round(dm.ts, 3),
-                    "time": format_timestamp(dm.ts, "%H:%M:%S"),
-                    "kind": kind,
-                    "uname": _one_line(dm.uname),
-                    "text": clean_text,
-                }
-            )
+            item: Dict[str, Any] = {
+                "ts": round(dm.ts, 3),
+                "time": format_timestamp(dm.ts, "%H:%M:%S"),
+                "kind": kind,
+                "uid": dm.uid,
+                "uname": _one_line(dm.uname),
+                "text": clean_text,
+            }
+            if dm.reply_mid:
+                item["reply_mid"] = dm.reply_mid
+            entries.append(item)
 
         entries.sort(key=lambda item: item["ts"])
         return entries

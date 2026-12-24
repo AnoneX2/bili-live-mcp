@@ -351,6 +351,70 @@ class RoomManager:
             "source": "one_shot",
         }
 
+    async def send_danmaku(
+        self,
+        room_id: int,
+        message: str,
+        *,
+        reply_mid: int = 0,
+    ) -> Dict[str, Any]:
+        """Send a danmaku (normal or replying to reply_mid) as-is and classify Bilibili's result."""
+        rid = int(room_id)
+        if rid <= 0:
+            raise ValueError("room_id must be a positive integer")
+        if int(reply_mid) < 0:
+            raise ValueError("reply_mid must be >= 0")
+        if not message:
+            return {
+                "ok": False,
+                "room_id": rid,
+                "error_code": "empty_message",
+                "retryable": False,
+                "error": "message must not be empty",
+                "account": self.account_info(),
+            }
+
+        obs = self._find_observer(rid)
+        if obs is not None:
+            canonical = obs.room_id
+        else:
+            init = await self.api.room_init(rid)
+            canonical = init.room_id
+
+        res = await self.api.send_danmaku(
+            canonical,
+            message,
+            reply_mid=int(reply_mid) if int(reply_mid) > 0 else None,
+        )
+        out: Dict[str, Any] = {
+            "ok": res.ok,
+            "room_id": canonical,
+            "message": message,
+            "account": self.account_info(),
+        }
+        if int(reply_mid) > 0:
+            out["reply_mid"] = int(reply_mid)
+
+        if res.ok:
+            logger.info("room=%s 发送弹幕成功 (reply_mid=%s): %s", canonical, reply_mid, message[:80])
+            return out
+
+        out["error_code"] = res.error_code
+        out["retryable"] = res.retryable
+        out["bili_code"] = res.bili_code
+        out["bili_message"] = res.bili_message
+        if "\n" in message or "\r" in message:
+            out["contains_newline"] = True
+        logger.warning(
+            "room=%s 发送弹幕失败 code=%s retryable=%s bili_code=%s bili_msg=%s",
+            canonical,
+            res.error_code,
+            res.retryable,
+            res.bili_code,
+            res.bili_message,
+        )
+        return out
+
     def search_history(
         self,
         room_id: int,
@@ -371,6 +435,13 @@ class RoomManager:
             "kind": kind,
             "count": len(hits),
             "hits": hits,
+        }
+
+    def account_info(self) -> Dict[str, Any]:
+        return {
+            "logged_in": self.logged_in,
+            "uid": self.account_uid,
+            "uname": self.account_uname,
         }
 
     def health(self) -> Dict[str, Any]:

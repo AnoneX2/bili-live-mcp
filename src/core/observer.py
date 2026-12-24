@@ -668,7 +668,14 @@ class RoomObserver:
             event = await hub.next_event(timeout=2.0)
             if event is None:
                 continue
-            ctx.add_danmaku(event.uname, event.text, ts=event.ts, uid=event.uid, kind=event.kind)
+            ctx.add_danmaku(
+                event.uname,
+                event.text,
+                ts=event.ts,
+                uid=event.uid,
+                kind=event.kind,
+                reply_mid=event.reply_mid,
+            )
 
     async def _monitor(
         self,
