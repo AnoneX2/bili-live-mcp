@@ -3,8 +3,8 @@
 # Running without config.yaml is also supported (uses defaults + env vars).
 
 app:
-  # Optional rooms to start watching immediately on startup.
-  # Leave empty to manage rooms dynamically via MCP tools (watch_room / unwatch_room).
+  # Optional rooms to follow immediately on startup.
+  # Leave empty to manage rooms dynamically via MCP tools (follow_room / unfollow_room).
   rooms: []
   # Example:
   # rooms:
@@ -18,8 +18,8 @@ app:
   data_dir: "data"
   retention_days: 7
   max_concurrent_rooms: 3
-  # Auto-unwatch rooms not queried for N seconds (0 = never auto-stop)
-  idle_unwatch_sec: 0
+  # Auto-unfollow rooms not queried for N seconds (0 = never auto-stop)
+  idle_unfollow_sec: 0
 
 bili:
   cookie_file: "data/cookies.json"

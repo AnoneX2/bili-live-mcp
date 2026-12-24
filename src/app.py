@@ -153,7 +153,7 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--port", type=int, default=None, help="Bind port for streamable-http")
     serve.add_argument("--path", default=None, help="MCP HTTP endpoint path (default: /mcp)")
     serve.add_argument("--token", default=None, help="Bearer auth token (overrides MCP_AUTH_TOKEN)")
-    serve.add_argument("--room", type=int, default=None, help="Pre-watch a room on startup")
+    serve.add_argument("--room", type=int, default=None, help="Pre-follow a room on startup")
     serve.set_defaults(func=cmd_serve)
 
     login = sub.add_parser("login", help="QR-code login to Bilibili (saves data/cookies.json)")

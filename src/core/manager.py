@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import aiohttp
 
 from ..asr.xasr_engine import XASREngine
-from ..bili.api import BiliAPI, BiliAPIError
+from ..bili.api import BiliAPI, BiliAPIError, normalize_live_time
 from ..bili.auth import ensure_login, load_cookies
 from ..bili.session import create_session
 from ..config import Config, RoomSpec
@@ -31,8 +31,8 @@ class RoomLimitError(RuntimeError):
         self.limit = limit
         self.active_rooms = active_rooms
         super().__init__(
-            f"已达到最大并发监听房间数上限 ({limit})，当前正在监听: {active_rooms}。"
-            "请先调用 unwatch_room 释放一个房间后再试。"
+            f"已达到最大并发关注房间数上限 ({limit})，当前正在关注: {active_rooms}。"
+            "请先调用 unfollow_room 释放一个房间后再试。"
         )
 
 
@@ -41,7 +41,7 @@ class ASRUnavailableError(RuntimeError):
 
 
 class RoomManager:
-    """Owns shared runtime resources and manages dynamically watched live rooms."""
+    """Owns shared runtime resources and manages dynamically followed live rooms."""
 
     def __init__(self, cfg: Config, *, asr: Optional[XASREngine] = None):
         self._cfg = cfg
@@ -102,19 +102,19 @@ class RoomManager:
         if warmup_asr:
             problems = self._asr.check_assets()
             if problems:
-                logger.warning("ASR 模型暂不可用（稍后 watch_room 会失败）: %s", "; ".join(problems))
+                logger.warning("ASR 模型暂不可用（稍后 follow_room 会失败）: %s", "; ".join(problems))
             else:
                 self._bg_tasks.append(
                     asyncio.create_task(self._warmup_asr_safe(), name="asr-warmup")
                 )
 
         self._bg_tasks.append(asyncio.create_task(self._retention_loop(), name="retention"))
-        if self._cfg.app.idle_unwatch_sec > 0:
+        if self._cfg.app.idle_unfollow_sec > 0:
             self._bg_tasks.append(asyncio.create_task(self._idle_reaper_loop(), name="idle-reaper"))
 
         for spec in self._cfg.active_rooms():
             try:
-                await self.watch_room(
+                await self.follow_room(
                     spec.room_id,
                     alias=spec.alias,
                     asr_mode=spec.asr_mode,
@@ -125,7 +125,7 @@ class RoomManager:
                 logger.error("启动预配房间 %s 失败: %s", spec.display(), exc)
 
         logger.info(
-            "RoomManager 已启动（login=%s, pre_watched=%d, max_rooms=%d）",
+            "RoomManager 已启动（login=%s, pre_followed=%d, max_rooms=%d）",
             f"{uname}({mid})" if is_login else "anonymous",
             len(self._observers),
             self._cfg.app.max_concurrent_rooms,
@@ -186,13 +186,13 @@ class RoomManager:
             "online": info.online,
             "live_status": info.live_status,
             "is_live": info.is_live,
-            "live_time": info.live_time,
-            "is_watched": obs is not None,
+            "live_time": normalize_live_time(info.live_time),
+            "is_followed": obs is not None,
         }
 
-    # ---------------------------------------------------------------- Watch / Unwatch
+    # ---------------------------------------------------------------- Follow / Unfollow
 
-    async def watch_room(
+    async def follow_room(
         self,
         room_id: int,
         *,
@@ -211,7 +211,7 @@ class RoomManager:
             existing = self._find_observer(rid)
             if existing is not None:
                 existing.touch()
-                return {"already_watching": True, "room": existing.status()}
+                return {"already_following": True, "room": existing.status()}
 
             canonical = rid
             try:
@@ -221,9 +221,9 @@ class RoomManager:
                 if existing is not None:
                     self._alias_index[rid] = canonical
                     existing.touch()
-                    return {"already_watching": True, "room": existing.status()}
+                    return {"already_following": True, "room": existing.status()}
             except BiliAPIError as exc:
-                logger.warning("watch_room(%s) 预解析失败，交由 observer 重试: %s", rid, exc)
+                logger.warning("follow_room(%s) 预解析失败，交由 observer 重试: %s", rid, exc)
 
             limit = self._cfg.app.max_concurrent_rooms
             if len(self._observers) >= limit:
@@ -256,14 +256,14 @@ class RoomManager:
 
         if wait_sec > 0:
             await obs.wait_initial_state(timeout=wait_sec)
-        return {"already_watching": False, "room": obs.status()}
+        return {"already_following": False, "room": obs.status()}
 
-    async def unwatch_room(self, room_id: int) -> Dict[str, Any]:
+    async def unfollow_room(self, room_id: int) -> Dict[str, Any]:
         rid = int(room_id)
         async with self._lock:
             obs = self._find_observer(rid)
             if obs is None:
-                return {"stopped": False, "reason": f"room {rid} is not currently watched"}
+                return {"stopped": False, "reason": f"room {rid} is not currently followed"}
             canonical = obs.room_id
             self._observers.pop(canonical, None)
             self._observers.pop(obs.input_room_id, None)
@@ -303,7 +303,7 @@ class RoomManager:
         obs = self._find_observer(int(room_id))
         if obs is None:
             raise KeyError(
-                f"room {room_id} is not being watched. Call watch_room({room_id}) first."
+                f"room {room_id} is not being followed. Call follow_room({room_id}) first."
             )
         return obs.get_snapshot(
             window_sec=window_sec,
@@ -320,16 +320,29 @@ class RoomManager:
         fresh: bool = True,
         timeout: float = 10.0,
     ) -> Tuple[Optional[Frame], Dict[str, Any]]:
-        """Grab a live frame. Works for both watched rooms and ad-hoc unwatched live rooms."""
+        """Grab a live frame. Works for both followed rooms and ad-hoc unfollowed live rooms."""
         rid = int(room_id)
         obs = self._find_observer(rid)
         if obs is not None:
             if not obs.is_live:
-                return None, {"room_id": obs.room_id, "error": f"room is currently {obs.state}"}
+                return None, {
+                    "ok": False,
+                    "room_id": obs.room_id,
+                    "error_code": "room_offline",
+                    "error": f"room is currently {obs.state}",
+                    "retryable": False,
+                }
             frame = await obs.grab_frame(fresh=fresh, timeout=timeout)
             if frame is None:
-                return None, {"room_id": obs.room_id, "error": "failed to capture frame from live stream"}
+                return None, {
+                    "ok": False,
+                    "room_id": obs.room_id,
+                    "error_code": "frame_capture_failed",
+                    "error": "failed to capture frame from live stream",
+                    "retryable": True,
+                }
             return frame, {
+                "ok": True,
                 "room_id": obs.room_id,
                 "title": obs.title,
                 "streamer": obs.uname,
@@ -337,13 +350,19 @@ class RoomManager:
                 "width": frame.width,
                 "height": frame.height,
                 "bytes": len(frame.jpeg),
-                "source": "watched_observer",
+                "source": "followed_observer",
             }
 
         # One-shot frame capture without starting ASR/danmaku
         init = await self.api.room_init(rid)
         if not init.is_live:
-            return None, {"room_id": init.room_id, "error": "room is offline"}
+            return None, {
+                "ok": False,
+                "room_id": init.room_id,
+                "error_code": "room_offline",
+                "error": "room is offline",
+                "retryable": False,
+            }
         resolver = StreamResolver(self.api, self._cfg, init.room_id, qn=self._cfg.stream.qn, role="单次抓帧")
 
         async def _provider() -> str:
@@ -352,8 +371,15 @@ class RoomManager:
         grabber = FrameGrabber(self._cfg, init.room_id, _provider, on_dead_url=resolver.mark_bad)
         frame = await grabber.grab(timeout=timeout)
         if frame is None:
-            return None, {"room_id": init.room_id, "error": "failed to capture frame from live stream"}
+            return None, {
+                "ok": False,
+                "room_id": init.room_id,
+                "error_code": "frame_capture_failed",
+                "error": "failed to capture frame from live stream",
+                "retryable": True,
+            }
         return frame, {
+            "ok": True,
             "room_id": init.room_id,
             "ts": frame.ts,
             "width": frame.width,
@@ -411,6 +437,7 @@ class RoomManager:
             return out
 
         out["error_code"] = res.error_code
+        out["error"] = res.bili_message or res.error_code
         out["retryable"] = res.retryable
         out["bili_code"] = res.bili_code
         out["bili_message"] = res.bili_message
@@ -438,7 +465,7 @@ class RoomManager:
         obs = self._find_observer(int(room_id))
         if obs is None:
             raise KeyError(
-                f"room {room_id} is not being watched. Call watch_room({room_id}) first."
+                f"room {room_id} is not being followed. Call follow_room({room_id}) first."
             )
         hits = obs.search_history(query, kind=kind, limit=limit, order=order)
         return {
@@ -464,7 +491,7 @@ class RoomManager:
             "logged_in": self.logged_in,
             "asr_loaded": self._asr._model is not None,
             "asr_assets_ok": not bool(self._asr.check_assets()),
-            "watched_rooms": len(self._observers),
+            "followed_rooms": len(self._observers),
             "max_concurrent_rooms": self._cfg.app.max_concurrent_rooms,
         }
 
@@ -484,7 +511,7 @@ class RoomManager:
                 logger.warning("清理旧记录失败: %s", exc)
 
     async def _idle_reaper_loop(self) -> None:
-        idle_limit = float(self._cfg.app.idle_unwatch_sec)
+        idle_limit = float(self._cfg.app.idle_unfollow_sec)
         while not self._stop.is_set():
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=60.0)
@@ -498,5 +525,5 @@ class RoomManager:
                 if (now - obs.last_access_ts) > idle_limit
             ]
             for rid in stale_ids:
-                logger.info("room=%s 超过 %.0fs 未被查询，自动停止监听以释放资源", rid, idle_limit)
-                await self.unwatch_room(rid)
+                logger.info("room=%s 超过 %.0fs 未被查询，自动取消关注以释放资源", rid, idle_limit)
+                await self.unfollow_room(rid)

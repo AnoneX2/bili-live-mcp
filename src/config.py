@@ -32,7 +32,7 @@ class RoomSpec:
 
 @dataclass
 class AppConfig:
-    # Optional pre-watched rooms on startup; can be empty when rooms are managed via MCP tools.
+    # Optional pre-followed rooms on startup; can be empty when rooms are managed via MCP tools.
     rooms: List[RoomSpec] = field(default_factory=list)
     log_level: str = "INFO"
     log_dir: str = "logs"
@@ -41,8 +41,8 @@ class AppConfig:
     retention_days: int = 7
     # Guardrail for CPU-bound shared X-ASR decoding lock.
     max_concurrent_rooms: int = 3
-    # Auto-unwatch rooms that haven't been queried for N seconds (0 = disabled).
-    idle_unwatch_sec: float = 0.0
+    # Auto-unfollow rooms that haven't been queried for N seconds (0 = disabled).
+    idle_unfollow_sec: float = 0.0
 
 
 @dataclass
@@ -188,8 +188,8 @@ class Config:
         errors: List[str] = []
         if self.app.max_concurrent_rooms < 1:
             errors.append("app.max_concurrent_rooms must be >= 1")
-        if self.app.idle_unwatch_sec < 0:
-            errors.append("app.idle_unwatch_sec must be >= 0")
+        if self.app.idle_unfollow_sec < 0:
+            errors.append("app.idle_unfollow_sec must be >= 0")
         if self.vad.sample_rate != 16000:
             errors.append("vad.sample_rate must be 16000 (required by X-ASR)")
         if self.vad.max_speech_ms <= self.vad.min_speech_ms:
@@ -274,8 +274,8 @@ def _apply_env(cfg: Config) -> None:
         cfg.app.log_level = v.strip().upper()
     if v := os.environ.get("BILI_MCP_MAX_ROOMS"):
         cfg.app.max_concurrent_rooms = int(v)
-    if v := os.environ.get("BILI_MCP_IDLE_UNWATCH_SEC"):
-        cfg.app.idle_unwatch_sec = float(v)
+    if v := (os.environ.get("BILI_MCP_IDLE_UNFOLLOW_SEC") or os.environ.get("BILI_MCP_IDLE_UNWATCH_SEC")):
+        cfg.app.idle_unfollow_sec = float(v)
     if v := os.environ.get("BILI_MCP_RETENTION_DAYS"):
         cfg.app.retention_days = int(v)
     if v := os.environ.get("BILI_MCP_DATA_DIR"):
@@ -319,6 +319,11 @@ def build_config(raw: Dict[str, Any]) -> Config:
         raise ValueError(f"unknown config sections: {sorted(unknown)}")
     app_raw = dict(raw.get("app") or {})
     rooms = _parse_rooms(app_raw.pop("rooms", None))
+    # Backward-compatible config key alias
+    if "idle_unwatch_sec" in app_raw and "idle_unfollow_sec" not in app_raw:
+        app_raw["idle_unfollow_sec"] = app_raw.pop("idle_unwatch_sec")
+    else:
+        app_raw.pop("idle_unwatch_sec", None)
     return Config(
         app=AppConfig(rooms=rooms, **_filter_known(AppConfig, app_raw)),
         bili=BiliConfig(**_filter_known(BiliConfig, raw.get("bili") or {})),

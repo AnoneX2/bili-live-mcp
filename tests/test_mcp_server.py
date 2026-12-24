@@ -10,7 +10,7 @@ from typing import Optional
 import httpx
 import pytest
 
-from src.bili.api import RoomInfo
+from src.bili.api import RoomInfo, normalize_live_time
 from src.config import Config
 from src.core.context import RoomContext
 from src.core.manager import RoomManager
@@ -119,9 +119,21 @@ class _StubBiliAPI:
     async def room_init(self, room_id_or_short: int) -> RoomInfo:
         # Map short id 777 -> canonical 777000
         canonical = 777000 if room_id_or_short == 777 else room_id_or_short
-        return RoomInfo(room_id=canonical, uid=100, live_status=1)
+        live_status = 0 if canonical == 999 else 1
+        return RoomInfo(room_id=canonical, uid=100, live_status=live_status)
 
     async def room_info(self, room_id: int) -> RoomInfo:
+        if room_id == 999:
+            return RoomInfo(
+                room_id=999,
+                uid=100,
+                live_status=0,
+                title="",
+                uname="",
+                online=0,
+                area_name="游戏",
+                live_time=normalize_live_time("0000-00-00 00:00:00"),
+            )
         return RoomInfo(
             room_id=room_id,
             uid=100,
@@ -130,7 +142,7 @@ class _StubBiliAPI:
             uname=f"Streamer_{room_id}",
             online=1234,
             area_name="游戏",
-            live_time="2026-12-23 20:00:00",
+            live_time=normalize_live_time("2026-12-23 20:00:00"),
         )
 
 
@@ -153,7 +165,7 @@ def _make_stub_manager(tmp_path, *, max_rooms: int = 2, token: str = ""):
 
 
 @pytest.mark.asyncio
-async def test_manager_watch_alias_limit_and_unwatch(tmp_path, monkeypatch):
+async def test_manager_follow_alias_limit_and_unfollow(tmp_path, monkeypatch):
     cfg, mgr = _make_stub_manager(tmp_path, max_rooms=1)
 
     def _fake_obs_ctor(c, spec, *, api, session, asr):
@@ -161,17 +173,17 @@ async def test_manager_watch_alias_limit_and_unwatch(tmp_path, monkeypatch):
 
     monkeypatch.setattr("src.core.manager.RoomObserver", _fake_obs_ctor)
 
-    res1 = await mgr.watch_room(777, alias="Test")
-    assert res1["already_watching"] is False
+    res1 = await mgr.follow_room(777, alias="Test")
+    assert res1["already_following"] is False
     assert res1["room"]["room_id"] == 777000
 
     # Calling with short id OR canonical id is idempotent
-    res_dup = await mgr.watch_room(777000)
-    assert res_dup["already_watching"] is True
+    res_dup = await mgr.follow_room(777000)
+    assert res_dup["already_following"] is True
 
     # Max concurrent rooms guardrail
-    with pytest.raises(RuntimeError, match="最大并发监听房间数上限"):
-        await mgr.watch_room(888)
+    with pytest.raises(RuntimeError, match="最大并发关注房间数上限"):
+        await mgr.follow_room(888)
 
     # Snapshot & search work via short room ID alias
     snap = mgr.get_snapshot(777, window_sec=0.0)
@@ -181,13 +193,23 @@ async def test_manager_watch_alias_limit_and_unwatch(tmp_path, monkeypatch):
     hits = mgr.search_history(777, "测试")
     assert hits["count"] == 1
 
-    # Frame grab works
+    # Frame grab works on live followed room
     frame, meta = await mgr.get_frame(777, fresh=True)
     assert frame is not None
+    assert meta["ok"] is True
+    assert meta["source"] == "followed_observer"
     assert meta["width"] == 640
 
-    # Unwatch frees slot
-    stopped = await mgr.unwatch_room(777)
+    # Frame grab on offline room returns unified error shape
+    off_frame, off_meta = await mgr.get_frame(999, fresh=True)
+    assert off_frame is None
+    assert off_meta["ok"] is False
+    assert off_meta["error_code"] == "room_offline"
+    assert off_meta["retryable"] is False
+    assert off_meta["error"]
+
+    # Unfollow frees slot
+    stopped = await mgr.unfollow_room(777)
     assert stopped["stopped"] is True
     assert mgr.list_rooms() == []
 
@@ -212,9 +234,9 @@ async def test_mcp_tools_direct_invocation(tmp_path, monkeypatch):
     names = {t.name for t in tools}
     assert {
         "get_room_info",
-        "watch_room",
-        "unwatch_room",
-        "list_watched_rooms",
+        "follow_room",
+        "unfollow_room",
+        "list_followed_rooms",
         "get_live_snapshot",
         "get_live_frame",
         "search_live_history",
@@ -223,17 +245,46 @@ async def test_mcp_tools_direct_invocation(tmp_path, monkeypatch):
         "search_sessions",
     } <= names
 
-    # Call get_room_info -> uses `streamer` and `streamer_uid`
+    # Call get_room_info -> uses `streamer`, `streamer_uid`, `is_followed`, and normalized `live_time`
     info_res = json.loads(_blocks(await mcp.call_tool("get_room_info", {"room_id": 777}))[0].text)
     assert info_res["streamer"] == "Streamer_777000"
     assert info_res["streamer_uid"] == 100
+    assert info_res["is_followed"] is False
+    assert info_res["live_time"] == "2026-12-23 20:00:00"
     assert "uname" not in info_res
 
-    # Call watch_room
-    watch_blocks = _blocks(await mcp.call_tool("watch_room", {"room_id": 777, "alias": "Demo"}))
-    watch_payload = json.loads(watch_blocks[0].text)
-    assert watch_payload["room"]["room_id"] == 777000
-    assert watch_payload["room"]["streamer"] == "Streamer_777000"
+    # Offline room normalizes "0000-00-00 00:00:00" live_time to None
+    off_info = json.loads(_blocks(await mcp.call_tool("get_room_info", {"room_id": 999}))[0].text)
+    assert off_info["is_live"] is False
+    assert off_info["live_time"] is None
+
+    # Unfollowed room snapshot returns unified room_not_followed error
+    unfollowed_snap = json.loads(
+        _blocks(await mcp.call_tool("get_live_snapshot", {"room_id": 888}))[0].text
+    )
+    assert unfollowed_snap["ok"] is False
+    assert unfollowed_snap["error_code"] == "room_not_followed"
+    assert unfollowed_snap["retryable"] is False
+    assert unfollowed_snap["error"]
+
+    # Offline room frame returns unified room_offline error
+    off_frame = json.loads(
+        _blocks(await mcp.call_tool("get_live_frame", {"room_id": 999}))[0].text
+    )
+    assert off_frame["ok"] is False
+    assert off_frame["error_code"] == "room_offline"
+    assert off_frame["retryable"] is False
+    assert off_frame["error"]
+
+    # Call follow_room
+    follow_blocks = _blocks(await mcp.call_tool("follow_room", {"room_id": 777, "alias": "Demo"}))
+    follow_payload = json.loads(follow_blocks[0].text)
+    assert follow_payload["room"]["room_id"] == 777000
+    assert follow_payload["room"]["streamer"] == "Streamer_777000"
+    assert follow_payload["already_following"] is False
+
+    info_after = json.loads(_blocks(await mcp.call_tool("get_room_info", {"room_id": 777}))[0].text)
+    assert info_after["is_followed"] is True
 
     # Call get_live_snapshot (default format="text", include_frame=False -> compact text only, no duplicate items)
     snap_blocks = _blocks(await mcp.call_tool("get_live_snapshot", {"room_id": 777, "window_sec": 0}))
@@ -338,6 +389,7 @@ async def test_http_bearer_auth_and_healthz(tmp_path):
             body = r_health.json()
             assert body["service"] == "bili-live-mcp"
             assert body["status"] == "ok"
+            assert body["followed_rooms"] == 0
 
             # /mcp without token -> 401
             r_unauth = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"})

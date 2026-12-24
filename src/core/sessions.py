@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 from typing import AbstractSet, Any, Dict, List, Optional, Tuple
 
+from ..bili.api import normalize_live_time
 from ..config import Config
 from ..util.timezone import format_timestamp
 from .context import _one_line
@@ -189,7 +190,7 @@ def _session_summary(
         "alias": str(dump.get("alias") or ""),
         "title": str(dump.get("title") or ""),
         "area_name": str(dump.get("area_name") or ""),
-        "live_time": str(dump.get("live_time") or ""),
+        "live_time": normalize_live_time(dump.get("live_time")),
         "observed_started_at": round(started_at, 1),
         "observed_start_time": format_timestamp(started_at, "%Y-%m-%d %H:%M:%S") if started_at > 0 else "",
         "observed_updated_at": round(updated_at, 1),
@@ -290,7 +291,7 @@ class SessionStore:
                         summary["alias"],
                         summary["title"],
                         summary["area_name"],
-                        summary["live_time"],
+                        summary["live_time"] or "",
                     ]
                 ).lower()
                 if needle not in haystack:

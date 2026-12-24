@@ -40,15 +40,15 @@ MAX_DAYS = 3_650
 
 SERVER_INSTRUCTIONS = (
     "Bilibili live stream perception and danmaku interaction server. "
-    "For LIVE streams: use get_room_info to check status, watch_room to begin background ASR + danmaku collection, "
-    "get_live_snapshot to fetch merged speech/danmaku timeline (includes your own account uname/uid and viewer uids; "
-    "pass since_ts for incremental polling; set include_frame=true only if you support image inputs), "
-    "get_live_frame to grab a frame on demand, send_danmaku to send normal or reply_mid danmaku "
-    "(respect retryable=false errors and do not retry blindly), search_live_history to search the current live session, "
-    "and unwatch_room when done. "
-    "For PAST / OFFLINE streams (e.g. 'what happened last night?'): use list_sessions to find archived session_ids, "
-    "get_session_timeline to read chronological time slices (default speech + SuperChats, pass next_start_min/next_after_ts to page), "
-    "and search_sessions to jump directly to matching moments across past sessions."
+    "For LIVE / FOLLOWED rooms: use get_room_info to check status without following; "
+    "follow_room to add a room to this MCP server's local observation list (polls while offline and automatically starts "
+    "ASR + danmaku collection as soon as it goes live; does NOT modify your Bilibili account's follow list); "
+    "list_followed_rooms to inspect all followed rooms; get_live_snapshot to fetch merged speech/danmaku timeline "
+    "(includes your account uname/uid and viewer uids; pass since_ts for incremental polling); "
+    "get_live_frame to grab a frame on demand; send_danmaku to send normal or reply_mid danmaku; "
+    "search_live_history to search/list the current live session; and unfollow_room when done. "
+    "For PAST / OFFLINE sessions: use list_sessions, get_session_timeline, and search_sessions. "
+    "All tool error responses share the unified shape {ok: false, error_code, error, retryable}."
 )
 
 
@@ -109,26 +109,27 @@ def _validate_non_negative_ts(name: str, value: float) -> float:
 
 
 def _error_payload(tool_name: str, exc: Exception, **context: Any) -> Dict[str, Any]:
-    """Convert exceptions into stable, sanitized client error dicts without leaking internals."""
-    base: Dict[str, Any] = {k: v for k, v in context.items() if v is not None}
+    """Convert exceptions into unified {ok: false, error_code, error, retryable} dicts without leaking internals."""
+    base: Dict[str, Any] = {"ok": False, **{k: v for k, v in context.items() if v is not None}}
 
     if isinstance(exc, ValueError):
-        return {**base, "error_code": "invalid_argument", "error": str(exc)}
+        return {**base, "error_code": "invalid_argument", "error": str(exc), "retryable": False}
     if isinstance(exc, KeyError):
         rid = context.get("room_id")
         msg = (
-            f"room {rid} is not being watched. Call watch_room({rid}) first."
+            f"room {rid} is not being followed. Call follow_room({rid}) first."
             if rid is not None
-            else "requested room is not being watched"
+            else "requested room is not being followed"
         )
-        return {**base, "error_code": "room_not_watched", "error": msg}
+        return {**base, "error_code": "room_not_followed", "error": msg, "retryable": False}
     if isinstance(exc, FileNotFoundError):
-        return {**base, "error_code": "not_found", "error": "requested resource was not found"}
+        return {**base, "error_code": "not_found", "error": "requested resource was not found", "retryable": False}
     if isinstance(exc, RoomLimitError):
         return {
             **base,
             "error_code": "room_limit_reached",
-            "error": f"max concurrent watched rooms limit ({exc.limit}) reached; call unwatch_room first",
+            "error": f"max concurrent followed rooms limit ({exc.limit}) reached; call unfollow_room first",
+            "retryable": False,
             "max_concurrent_rooms": exc.limit,
             "active_rooms": exc.active_rooms,
         }
@@ -137,6 +138,7 @@ def _error_payload(tool_name: str, exc: Exception, **context: Any) -> Dict[str, 
             **base,
             "error_code": "asr_unavailable",
             "error": "speech recognition model is not ready on the server",
+            "retryable": False,
         }
     if isinstance(exc, BiliAPIError):
         logger.warning("MCP tool %s upstream Bilibili API error: %s", tool_name, exc)
@@ -145,10 +147,11 @@ def _error_payload(tool_name: str, exc: Exception, **context: Any) -> Dict[str, 
             "error_code": "upstream_api_error",
             "upstream_code": exc.code,
             "error": "bilibili upstream API request failed",
+            "retryable": not exc.is_risk and not exc.is_auth,
         }
 
     logger.exception("MCP tool %s unexpected error", tool_name)
-    return {**base, "error_code": "internal_error", "error": "internal server error"}
+    return {**base, "error_code": "internal_error", "error": "internal server error", "retryable": False}
 
 
 # ---------------------------------------------------------------- Security Guards (F-01 / F-02)
@@ -294,9 +297,9 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
     @mcp.tool(
         name="get_room_info",
         description=(
-            "Query Bilibili live room metadata (online status, title, streamer name, area, "
-            "online count, live_time) without starting audio/danmaku collection. "
-            "Supports both short room IDs and real room IDs."
+            "Query Bilibili live room metadata (online status, title, streamer, area, "
+            "online count, live_time) without following or starting streams. Supports short and real room IDs. "
+            "Note: live_time is null when offline; title/streamer may also be empty strings when offline (normal Bilibili API behavior)."
         ),
     )
     async def get_room_info(room_id: int) -> str:
@@ -312,15 +315,17 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
             return _json_text(err)
 
     @mcp.tool(
-        name="watch_room",
+        name="follow_room",
         description=(
-            "Start background observation (live audio -> X-ASR speech-to-text + danmaku/SC WebSocket) "
-            "for a Bilibili live room. Safe to call repeatedly (idempotent). "
-            "asr_mode: '' (use server default), 'segment' (VAD, filters pure BGM), or 'stream' (lower latency). "
+            "Add a Bilibili live room to this MCP server's local observation list (does NOT modify your Bilibili account's follow list). "
+            "While offline, the server polls periodically and automatically starts audio X-ASR speech-to-text + danmaku/SC recording "
+            "as soon as the streamer goes live. Safe to call repeatedly (idempotent). "
+            "Note: when offline, title/streamer may be empty strings and live_time is null. "
+            "asr_mode: '' (server default), 'segment' (VAD, filters pure BGM), or 'stream' (lower latency). "
             "Set enable_periodic_frame=true only if you need cached sub-second frames; otherwise frames are grabbed on demand."
         ),
     )
-    async def watch_room(
+    async def follow_room(
         room_id: int,
         alias: str = "",
         asr_mode: str = "",
@@ -331,46 +336,46 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
             rid = _validate_room_id(room_id, required=True)
             clean_alias = (alias or "").strip()[:64]
             mode = (asr_mode or "").strip() or None
-            result = await manager.watch_room(
+            result = await manager.follow_room(
                 rid,
                 alias=clean_alias,
                 asr_mode=mode,
                 enable_periodic_frame=enable_periodic_frame,
             )
-            _log_tool_done("watch_room", t0, ok=True, room_id=result["room"].get("room_id"), state=result["room"].get("state"))
+            _log_tool_done("follow_room", t0, ok=True, room_id=result["room"].get("room_id"), state=result["room"].get("state"))
             return _json_text(result)
         except Exception as exc:  # noqa: BLE001
-            err = _error_payload("watch_room", exc, room_id=room_id)
-            _log_tool_done("watch_room", t0, ok=False, room_id=room_id, error=err.get("error_code"))
+            err = _error_payload("follow_room", exc, room_id=room_id)
+            _log_tool_done("follow_room", t0, ok=False, room_id=room_id, error=err.get("error_code"))
             return _json_text(err)
 
     @mcp.tool(
-        name="unwatch_room",
+        name="unfollow_room",
         description=(
-            "Stop watching a Bilibili live room, close its ffmpeg audio pipeline and danmaku WebSocket, "
-            "save the session archive, and free a concurrency slot."
+            "Remove a room from this MCP server's local observation list (does NOT modify your Bilibili account's follow list), "
+            "close its ffmpeg audio pipeline and danmaku WebSocket, save the session archive, and free a concurrency slot."
         ),
     )
-    async def unwatch_room(room_id: int) -> str:
+    async def unfollow_room(room_id: int) -> str:
         t0 = time.perf_counter()
         try:
             rid = _validate_room_id(room_id, required=True)
-            result = await manager.unwatch_room(rid)
-            _log_tool_done("unwatch_room", t0, ok=True, room_id=rid, stopped=result.get("stopped"))
+            result = await manager.unfollow_room(rid)
+            _log_tool_done("unfollow_room", t0, ok=True, room_id=rid, stopped=result.get("stopped"))
             return _json_text(result)
         except Exception as exc:  # noqa: BLE001
-            err = _error_payload("unwatch_room", exc, room_id=room_id)
-            _log_tool_done("unwatch_room", t0, ok=False, room_id=room_id, error=err.get("error_code"))
+            err = _error_payload("unfollow_room", exc, room_id=room_id)
+            _log_tool_done("unfollow_room", t0, ok=False, room_id=room_id, error=err.get("error_code"))
             return _json_text(err)
 
     @mcp.tool(
-        name="list_watched_rooms",
+        name="list_followed_rooms",
         description=(
-            "List all currently watched Bilibili live rooms with live status, streamer/title, "
-            "audio/danmaku health, buffered counts, resource limits, and the current Bilibili account (uname/uid)."
+            "List all rooms currently followed in this MCP server's local observation list, with live/offline status, "
+            "streamer/title, audio/danmaku health, buffered counts, resource limits, and the current Bilibili account (uname/uid)."
         ),
     )
-    async def list_watched_rooms() -> str:
+    async def list_followed_rooms() -> str:
         return _json_text(
             {
                 "account": manager.account_info(),
@@ -382,7 +387,7 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
     @mcp.tool(
         name="get_live_snapshot",
         description=(
-            "Get the latest live context for a watched room: room metadata plus a chronological "
+            "Get the latest live context for a followed room: room metadata plus a chronological "
             "timeline merging streamer speech transcripts and audience danmaku/SuperChat, plus your account (uname/uid). "
             "Pass since_ts from the previous response's latest_ts for incremental polling (saves tokens). "
             "format: 'text' (default, compact timeline_text with viewer uids), 'json' (structured items only), or 'both'. "
@@ -469,9 +474,10 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
     @mcp.tool(
         name="get_live_frame",
         description=(
-            "Capture a single JPEG frame from a live Bilibili room (works for both watched and unwatched live rooms). "
+            "Capture a single JPEG frame from a live Bilibili room (works for both followed and unfollowed live rooms). "
             "return_format: 'image' (MCP ImageContent, default), 'file' (save under data/frames and return path), "
-            "or 'base64' (JSON with base64 JPEG string for text-only harnesses)."
+            "or 'base64' (JSON with base64 JPEG string for text-only harnesses). "
+            "On failure returns unified {ok: false, error_code, error, retryable} (e.g. room_offline, frame_capture_timeout)."
         ),
     )
     async def get_live_frame(
@@ -491,14 +497,21 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
                     timeout=12.0,
                 )
             except asyncio.TimeoutError:
-                frame, meta = None, {"room_id": rid, "error": "frame capture timed out"}
+                frame = None
+                meta = {
+                    "ok": False,
+                    "room_id": rid,
+                    "error_code": "frame_capture_timeout",
+                    "error": "frame capture timed out",
+                    "retryable": True,
+                }
         except Exception as exc:  # noqa: BLE001
             err = _error_payload("get_live_frame", exc, room_id=room_id)
             _log_tool_done("get_live_frame", t0, ok=False, room_id=room_id, error=err.get("error_code"))
             return [TextContent(type="text", text=_json_text(err))]
 
         if frame is None:
-            _log_tool_done("get_live_frame", t0, ok=False, room_id=rid, error=meta.get("error"))
+            _log_tool_done("get_live_frame", t0, ok=False, room_id=meta.get("room_id", rid), error=meta.get("error_code"))
             return [TextContent(type="text", text=_json_text(meta))]
 
         meta["captured_at"] = format_timestamp(frame.ts, "%Y-%m-%d %H:%M:%S")
@@ -557,7 +570,7 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
     @mcp.tool(
         name="search_live_history",
         description=(
-            "Search or list earlier speech transcripts, regular danmaku, or SuperChats in a watched room's current live session. "
+            "Search or list earlier speech transcripts, regular danmaku, or SuperChats in a followed room's current live session. "
             "query uses case-insensitive substring matching (NOT regex/wildcards). "
             "Pass query='' (empty string) to list entries of the given kind (e.g. kind='super_chat' to list all SCs). "
             "order: 'desc' (default, newest first, returns the latest N entries) or 'asc' (oldest first, returns earliest N). "
@@ -730,11 +743,11 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
 
     @mcp.resource(
         "bili://rooms",
-        name="watched_rooms",
-        description="JSON status list of all currently watched Bilibili live rooms.",
+        name="followed_rooms",
+        description="JSON status list of all rooms currently followed in this MCP server's local observation list.",
         mime_type="application/json",
     )
-    async def resource_watched_rooms() -> str:
+    async def resource_followed_rooms() -> str:
         return _json_text({"rooms": manager.list_rooms()})
 
     @mcp.resource(
@@ -753,7 +766,7 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
     @mcp.resource(
         "bili://room/{room_id}/timeline",
         name="room_timeline",
-        description="Recent speech + danmaku timeline text for a watched Bilibili live room.",
+        description="Recent speech + danmaku timeline text for a followed Bilibili live room.",
         mime_type="text/plain",
     )
     async def resource_room_timeline(room_id: str) -> str:

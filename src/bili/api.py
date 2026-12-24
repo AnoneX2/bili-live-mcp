@@ -57,6 +57,14 @@ class BiliAPIError(RuntimeError):
         return self.code in AUTH_CODES
 
 
+def normalize_live_time(raw: object) -> Optional[str]:
+    """Normalize empty or Bilibili's placeholder '0000-00-00 00:00:00' live_time to None."""
+    text = str(raw or "").strip()
+    if not text or text.startswith("0000-00-00"):
+        return None
+    return text
+
+
 @dataclass
 class RoomInfo:
     room_id: int
@@ -66,8 +74,8 @@ class RoomInfo:
     uname: str = ""
     online: int = 0
     area_name: str = ""
-    # 本场开播时间（get_info 的 live_time），用于识别「上一场结束、新一场开始」
-    live_time: str = ""
+    # 本场开播时间（get_info 的 live_time），未开播时归一化为 None
+    live_time: Optional[str] = None
 
     @property
     def is_live(self) -> bool:
@@ -232,7 +240,7 @@ class BiliAPI:
                 info.live_status = int(payload.get("live_status") or 0)
                 info.online = int(payload.get("online") or 0)
                 info.area_name = payload.get("area_name", "")
-                info.live_time = str(payload.get("live_time") or "")
+                info.live_time = normalize_live_time(payload.get("live_time"))
                 info.uname = str(payload.get("uname") or "")
             except (KeyError, TypeError, ValueError) as exc:
                 raise BiliAPIError(-1, f"响应格式异常: {exc}", "get_info") from exc

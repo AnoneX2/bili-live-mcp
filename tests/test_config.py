@@ -41,6 +41,23 @@ def test_env_overrides(monkeypatch, tmp_path):
     assert cfg.asr.mode == "stream"
 
 
+def test_idle_unfollow_backward_compat_aliases(monkeypatch, tmp_path):
+    # Legacy YAML key `idle_unwatch_sec` maps cleanly to `idle_unfollow_sec`
+    cfg_yaml = build_config({"app": {"idle_unwatch_sec": 900}})
+    assert cfg_yaml.app.idle_unfollow_sec == 900.0
+
+    # Legacy env var `BILI_MCP_IDLE_UNWATCH_SEC` works when new var is unset
+    monkeypatch.delenv("BILI_MCP_IDLE_UNFOLLOW_SEC", raising=False)
+    monkeypatch.setenv("BILI_MCP_IDLE_UNWATCH_SEC", "600")
+    cfg_env_old = load_config(None)
+    assert cfg_env_old.app.idle_unfollow_sec == 600.0
+
+    # New env var `BILI_MCP_IDLE_UNFOLLOW_SEC` takes precedence
+    monkeypatch.setenv("BILI_MCP_IDLE_UNFOLLOW_SEC", "1200")
+    cfg_env_new = load_config(None)
+    assert cfg_env_new.app.idle_unfollow_sec == 1200.0
+
+
 def test_unknown_section_rejected():
     with pytest.raises(ValueError, match="unknown config sections"):
         build_config({"llm": {"model": "foo"}})

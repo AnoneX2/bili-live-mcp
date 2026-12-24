@@ -16,7 +16,7 @@ import aiohttp
 
 from ..asr.types import ASRResult
 from ..asr.xasr_engine import XASREngine
-from ..bili.api import BiliAPI, BiliAPIError, RoomInfo
+from ..bili.api import BiliAPI, BiliAPIError, RoomInfo, normalize_live_time
 from ..bili.danmaku import DanmakuHub
 from ..config import Config, RoomSpec
 from ..core.context import RoomContext
@@ -80,7 +80,7 @@ class RoomObserver:
         self.uname: str = ""
         self.area_name: str = ""
         self.online: int = 0
-        self._live_time: str = ""
+        self._live_time: Optional[str] = None
         self.last_error: str = ""
 
         self._ctx: RoomContext = RoomContext(cfg)
@@ -311,7 +311,7 @@ class RoomObserver:
         self.uname = info.uname or ""
         self.area_name = info.area_name or ""
         self.online = int(info.online or 0)
-        self._live_time = info.live_time
+        self._live_time = normalize_live_time(info.live_time)
         self.state = "live"
         logger.info(
             "[%s] 开播中 room=%s 主播=%s 标题=%s 在线≈%s 分区=%s",
@@ -432,6 +432,7 @@ class RoomObserver:
             self._write_session(ctx, final=True)
             if not self._stop.is_set():
                 self.state = "offline"
+                self._live_time = None
             logger.info("[%s] 直播观测会话已结束", self.label)
 
     async def _bridge_stop(self, internal_stop: asyncio.Event) -> None:

@@ -7,6 +7,7 @@ import json
 
 import pytest
 
+from src.bili.api import normalize_live_time
 from src.config import Config
 from src.core.context import RoomContext
 from src.core.sessions import SessionStore
@@ -192,3 +193,32 @@ def test_session_store_live_state_format_and_empty_query(tmp_path):
         store.get_session_timeline("../cookies")
     with pytest.raises(FileNotFoundError):
         store.get_session_timeline("22637261-20990101-000000")
+
+
+def test_normalize_live_time_and_session_summary_nulls(tmp_path):
+    assert normalize_live_time(None) is None
+    assert normalize_live_time("") is None
+    assert normalize_live_time("   ") is None
+    assert normalize_live_time("0000-00-00 00:00:00") is None
+    assert normalize_live_time("2026-12-24 10:00:00") == "2026-12-24 10:00:00"
+
+    cfg = Config()
+    cfg.app.data_dir = str(tmp_path / "data")
+    now = 1_760_000_000.0
+    _write_archive(
+        cfg,
+        "1001-20261224-010000.json",
+        {
+            "room_id": 1001,
+            "title": "",
+            "live_time": "0000-00-00 00:00:00",
+            "started_at": now - 600,
+            "ended_at": now - 300,
+            "transcript": [],
+            "danmaku": [],
+        },
+    )
+    store = SessionStore(cfg)
+    listed = store.list_sessions(days=0, now=now)
+    assert len(listed) == 1
+    assert listed[0]["live_time"] is None

@@ -129,6 +129,7 @@ async def test_send_danmaku_structured_errors_and_newline_diagnostic(tmp_path):
     )
     assert muted["ok"] is False
     assert muted["error_code"] == "room_muted"
+    assert muted["error"] == "你已被禁言"
     assert muted["retryable"] is False
     assert muted["bili_code"] == 1003
     assert muted["bili_message"] == "你已被禁言"
@@ -146,6 +147,7 @@ async def test_send_danmaku_structured_errors_and_newline_diagnostic(tmp_path):
         _blocks(await mcp.call_tool("send_danmaku", {"room_id": 777, "message": "a\nb"}))[0].text
     )
     assert nl_fail["ok"] is False
+    assert nl_fail["error"] == "参数错误"
     assert nl_fail["contains_newline"] is True
     assert nl_fail["bili_code"] == -400
 
@@ -155,6 +157,7 @@ async def test_send_danmaku_structured_errors_and_newline_diagnostic(tmp_path):
     )
     assert empty["ok"] is False
     assert empty["error_code"] == "empty_message"
+    assert empty["error"]
     assert empty["retryable"] is False
 
     # Negative reply_mid rejected
@@ -163,7 +166,10 @@ async def test_send_danmaku_structured_errors_and_newline_diagnostic(tmp_path):
             await mcp.call_tool("send_danmaku", {"room_id": 777, "message": "hi", "reply_mid": -1})
         )[0].text
     )
+    assert bad_reply["ok"] is False
     assert bad_reply["error_code"] == "invalid_argument"
+    assert bad_reply["retryable"] is False
+    assert bad_reply["error"]
 
 
 @pytest.mark.asyncio
@@ -172,7 +178,7 @@ async def test_account_identity_and_viewer_uid_exposed(tmp_path):
     cfg, mgr = _make_mgr(tmp_path, api)
     mcp = create_mcp_server(mgr, cfg)
 
-    listed = json.loads(_blocks(await mcp.call_tool("list_watched_rooms", {}))[0].text)
+    listed = json.loads(_blocks(await mcp.call_tool("list_followed_rooms", {}))[0].text)
     assert listed["account"] == {"logged_in": True, "uid": 123456, "uname": "我的小号"}
 
     ctx = RoomContext(cfg)

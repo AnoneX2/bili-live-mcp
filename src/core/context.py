@@ -9,6 +9,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Any, Deque, Dict, List, Optional
 
+from ..bili.api import normalize_live_time
 from ..config import Config
 from ..util.timezone import format_timestamp
 
@@ -302,7 +303,7 @@ class RoomContext:
         self,
         room_id: int,
         title: str = "",
-        live_time: str = "",
+        live_time: Optional[str] = None,
         *,
         uname: str = "",
         alias: str = "",
@@ -320,7 +321,7 @@ class RoomContext:
             "alias": alias,
             "title": title,
             "area_name": area_name,
-            "live_time": live_time,
+            "live_time": normalize_live_time(live_time),
             "started_at": self.started_at,
             "updated_at": now,
             "ended_at": now if final else None,

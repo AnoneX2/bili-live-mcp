@@ -203,7 +203,9 @@ async def test_f03_internal_and_upstream_errors_do_not_leak_internals(tmp_path):
     )
     mcp = create_mcp_server(mgr, cfg)
     res = json.loads(_blocks(await mcp.call_tool("get_room_info", {"room_id": 12345}))[0].text)
+    assert res["ok"] is False
     assert res["error_code"] == "internal_error"
+    assert res["retryable"] is False
     assert "/etc/secret" not in res["error"]
 
     # Upstream BiliAPIError should not leak full URL
@@ -213,7 +215,9 @@ async def test_f03_internal_and_upstream_errors_do_not_leak_internals(tmp_path):
     )
     mcp2 = create_mcp_server(mgr2, cfg2)
     res2 = json.loads(_blocks(await mcp2.call_tool("get_room_info", {"room_id": 12345}))[0].text)
+    assert res2["ok"] is False
     assert res2["error_code"] == "upstream_api_error"
+    assert res2["retryable"] is False
     assert res2["upstream_code"] == -352
     assert "token=abc" not in res2["error"]
 
@@ -221,7 +225,9 @@ async def test_f03_internal_and_upstream_errors_do_not_leak_internals(tmp_path):
     res3 = json.loads(
         _blocks(await mcp.call_tool("get_session_timeline", {"session_id": "12345-20260101-000000"}))[0].text
     )
+    assert res3["ok"] is False
     assert res3["error_code"] == "not_found"
+    assert res3["retryable"] is False
     assert str(tmp_path) not in res3["error"]
 
 
@@ -372,7 +378,9 @@ async def test_f06_negative_budgets_rejected_at_mcp_and_core(tmp_path):
         ("search_sessions", {"query": "hi", "days": -3}),
     ]:
         out = json.loads(_blocks(await mcp.call_tool(tool_name, args))[0].text)
+        assert out["ok"] is False, f"{tool_name}({args}) -> {out}"
         assert out["error_code"] == "invalid_argument", f"{tool_name}({args}) -> {out}"
+        assert out["retryable"] is False, f"{tool_name}({args}) -> {out}"
 
     # Direct core budget bypass prevented
     ctx = RoomContext(cfg)

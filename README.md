@@ -15,12 +15,12 @@ Read-only **Model Context Protocol (MCP)** server that gives AI agents (Pi, Deep
 
 | Tool | Purpose |
 |---|---|
-| `get_room_info(room_id)` | Lightweight metadata lookup (online status, title, streamer, area, viewer count) without starting streams. |
-| `watch_room(room_id, alias="", asr_mode="", enable_periodic_frame=None)` | Start background audio ASR + danmaku collection for a room. Automatically restores context on same-session reconnect. |
-| `unwatch_room(room_id)` | Stop watching a room, cleanly close `ffmpeg`/WS, save session archive, and free a slot. |
-| `list_watched_rooms()` | List all watched rooms, live state, stream health, and buffered counts. |
+| `get_room_info(room_id)` | Lightweight metadata lookup (online status, title, streamer, area, viewer count, `live_time` or `null` when offline) without following or starting streams. |
+| `follow_room(room_id, alias="", asr_mode="", enable_periodic_frame=None)` | Add a room to this MCP server's local observation list (does NOT modify your Bilibili account follow list). Polls while offline and starts ASR + danmaku automatically when live. |
+| `unfollow_room(room_id)` | Remove a room from this MCP server's local observation list, close `ffmpeg`/WS, save session archive, and free a slot. |
+| `list_followed_rooms()` | List all followed rooms, live/offline state, stream health, buffered counts, and your Bilibili account (`uname`/`uid`). |
 | `get_live_snapshot(room_id, window_sec=300, since_ts=0, max_danmaku=50, max_chars=6000, include_frame=False, fresh_frame=False, format="text")` | Fetch merged chronological `[主播]` + `[弹幕]`/`[SC]` timeline + `latest_ts` cursor + current account `uname`/`uid`. `format`: `text` (default, compact with viewer UIDs), `json`, or `both`. |
-| `get_live_frame(room_id, fresh=True, return_format="image")` | Capture a JPEG frame (works on both watched and unwatched live rooms). `return_format`: `image` (MCP `ImageContent`), `file` (saved path), or `base64` (JSON). |
+| `get_live_frame(room_id, fresh=True, return_format="image")` | Capture a JPEG frame (works on both followed and unfollowed live rooms). `return_format`: `image` (MCP `ImageContent`), `file` (saved path), or `base64` (JSON). |
 | `send_danmaku(room_id, message, reply_mid=0)` | Send a normal or `reply_mid` danmaku (requires `data/cookies.json`); returns structured `ok`, `error_code`, `retryable`, `bili_code`, and `bili_message` so agents avoid blind retry loops. |
 | `search_live_history(room_id, query="", kind="all", limit=20, order="desc")` | Substring search or `query=""` list-all by `kind` across the current live buffer; `order`: `desc` (newest first, default) or `asc` (oldest first). |
 | `list_sessions(room_id=0, query="", days=7, limit=20)` | List sessions on disk with `session_state` (`observing` \| `archived`), `streamer`, `alias`, `title`, `live_time`, `observed_*` span, and counts. |
@@ -28,8 +28,8 @@ Read-only **Model Context Protocol (MCP)** server that gives AI agents (Pi, Deep
 | `search_sessions(query="", room_id=0, session_id="", kind="all", days=7, limit=30, order="desc")` | Substring search or `query=""` list-all across sessions (`order`: `desc` newest first or `asc` oldest first); returns `session_id` + `offset_min` to pair with `get_session_timeline`. |
 
 **Resources**:
-- `bili://rooms` — JSON status of watched rooms
-- `bili://room/{room_id}/timeline` — rendered timeline text for a watched room
+- `bili://rooms` — JSON status of followed rooms
+- `bili://room/{room_id}/timeline` — rendered timeline text for a followed room
 - `bili://sessions` — JSON summary of recent archived live sessions
 
 ---
@@ -133,9 +133,9 @@ Works out of the box without `config.yaml` (copy `config.example.yaml` to `confi
 | `BILI_MCP_HOST` | `127.0.0.1` (`0.0.0.0` in Docker) | Bind address inside process |
 | `BILI_MCP_ALLOWED_HOSTS` | *(empty)* | Comma-separated Host allowlist enabling strict DNS rebinding protection behind reverse proxies |
 | `BILI_MCP_TRANSPORT` | `streamable-http` | `streamable-http` or `stdio` |
-| `BILI_MCP_ROOMS` | *(empty)* | Comma-separated room IDs to pre-watch on boot |
-| `BILI_MCP_MAX_ROOMS` | `3` | Max concurrent watched rooms |
-| `BILI_MCP_IDLE_UNWATCH_SEC` | `0` | Auto-stop rooms idle for N seconds (`0` = disabled, keep `0` for 24/7 pre-watching) |
+| `BILI_MCP_ROOMS` | *(empty)* | Comma-separated room IDs to follow automatically on boot |
+| `BILI_MCP_MAX_ROOMS` | `3` | Max concurrent followed rooms |
+| `BILI_MCP_IDLE_UNFOLLOW_SEC` | `0` | Auto-unfollow rooms idle for N seconds (`0` = disabled, keep `0` for 24/7 following; alias `BILI_MCP_IDLE_UNWATCH_SEC` also supported) |
 | `BILI_MCP_RETENTION_DAYS` | `7` | Days to retain archived sessions & transcripts (`0` = keep forever) |
 | `ASR_MODE` | `segment` | `segment` (VAD) or `stream` (low latency) |
 | `XASR_THREADS` | `2` | ONNX Runtime CPU threads |
