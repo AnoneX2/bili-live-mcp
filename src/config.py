@@ -188,33 +188,50 @@ class Config:
             "mcp": asdict(self.mcp),
         }
 
+    @staticmethod
+    def _is_int(val: Any) -> bool:
+        return isinstance(val, int) and not isinstance(val, bool)
+
+    @staticmethod
+    def _is_num(val: Any) -> bool:
+        return isinstance(val, (int, float)) and not isinstance(val, bool)
+
     def validate(self) -> List[str]:
         errors: List[str] = []
-        if self.app.max_concurrent_rooms < 1:
-            errors.append("app.max_concurrent_rooms must be >= 1")
-        if self.app.idle_unfollow_sec < 0:
-            errors.append("app.idle_unfollow_sec must be >= 0")
-        if self.vad.sample_rate != 16000:
+        if not self._is_int(self.app.max_concurrent_rooms) or self.app.max_concurrent_rooms < 1:
+            errors.append("app.max_concurrent_rooms must be an integer >= 1")
+        if not self._is_num(self.app.idle_unfollow_sec) or self.app.idle_unfollow_sec < 0:
+            errors.append("app.idle_unfollow_sec must be a number >= 0")
+        if not self._is_int(self.vad.sample_rate) or self.vad.sample_rate != 16000:
             errors.append("vad.sample_rate must be 16000 (required by X-ASR)")
-        if self.vad.max_speech_ms <= self.vad.min_speech_ms:
+        if (
+            not self._is_int(self.vad.min_speech_ms)
+            or not self._is_int(self.vad.max_speech_ms)
+            or self.vad.max_speech_ms <= self.vad.min_speech_ms
+        ):
             errors.append("vad.max_speech_ms must be > vad.min_speech_ms")
         if self.asr.mode not in {"stream", "segment"}:
             errors.append(f"asr.mode invalid: {self.asr.mode} (expected stream/segment)")
-        if int(self.asr.xasr_chunk_ms) not in (160, 480, 960, 1920):
+        if not self._is_int(self.asr.xasr_chunk_ms) or self.asr.xasr_chunk_ms not in (160, 480, 960, 1920):
             errors.append("asr.xasr_chunk_ms must be one of 160/480/960/1920")
-        if not (1 <= int(self.asr.xasr_threads) <= 32):
-            errors.append("asr.xasr_threads must be in 1..32")
-        if self.asr.merge_wait_sec < 0.2:
+        if not self._is_int(self.asr.xasr_threads) or not (1 <= self.asr.xasr_threads <= 32):
+            errors.append("asr.xasr_threads must be an integer in 1..32")
+        if not self._is_num(self.asr.merge_wait_sec) or self.asr.merge_wait_sec < 0.2:
             errors.append("asr.merge_wait_sec must be >= 0.2")
-        if self.asr.merge_gap_max_sec <= self.asr.merge_wait_sec:
+        if (
+            not self._is_num(self.asr.merge_gap_max_sec)
+            or (self._is_num(self.asr.merge_wait_sec) and self.asr.merge_gap_max_sec <= self.asr.merge_wait_sec)
+        ):
             errors.append("asr.merge_gap_max_sec must be > asr.merge_wait_sec")
-        if self.stream.image_max_side < 64:
-            errors.append("stream.image_max_side must be >= 64")
+        if not self._is_int(self.stream.image_max_side) or self.stream.image_max_side < 64:
+            errors.append("stream.image_max_side must be an integer >= 64")
         if self.mcp.transport not in {"streamable-http", "stdio"}:
             errors.append(f"mcp.transport invalid: {self.mcp.transport}")
-        if not (1 <= int(self.mcp.port) <= 65535):
-            errors.append("mcp.port must be in 1..65535")
-        if (
+        if not self._is_int(self.mcp.port) or not (1 <= self.mcp.port <= 65535):
+            errors.append("mcp.port must be an integer in 1..65535")
+        if not isinstance(self.mcp.host, str) or not self.mcp.host.strip():
+            errors.append("mcp.host must be a non-empty string")
+        elif (
             self.mcp.transport == "streamable-http"
             and not is_loopback_host(self.mcp.host)
             and not self.mcp.auth_token
@@ -225,12 +242,16 @@ class Config:
                 "Set MCP_AUTH_TOKEN (recommended), bind to 127.0.0.1, or explicitly set "
                 "mcp.allow_insecure_no_auth=true (BILI_MCP_ALLOW_INSECURE_NO_AUTH=1) on a trusted private network."
             )
-        if not isinstance(self.mcp.allowed_hosts, list):
-            errors.append("mcp.allowed_hosts must be a list of strings")
-        if not isinstance(self.mcp.allowed_origins, list):
-            errors.append("mcp.allowed_origins must be a list of strings")
+        if not isinstance(self.mcp.allowed_hosts, list) or not all(
+            isinstance(x, str) and x.strip() for x in self.mcp.allowed_hosts
+        ):
+            errors.append("mcp.allowed_hosts must be a list of non-empty strings")
+        if not isinstance(self.mcp.allowed_origins, list) or not all(
+            isinstance(x, str) and x.strip() for x in self.mcp.allowed_origins
+        ):
+            errors.append("mcp.allowed_origins must be a list of non-empty strings")
         for spec in self.app.rooms:
-            if spec.room_id <= 0:
+            if not self._is_int(spec.room_id) or spec.room_id <= 0:
                 errors.append(f"invalid room_id: {spec.room_id}")
             if spec.asr_mode and spec.asr_mode not in {"stream", "segment"}:
                 errors.append(f"invalid room asr_mode: {spec.asr_mode}")

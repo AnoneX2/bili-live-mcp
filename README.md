@@ -1,13 +1,13 @@
 # bili-live-mcp
 
-Read-only **Model Context Protocol (MCP)** server that gives AI agents (Pi, DeepSeek Harness, Claude, Cursor, custom agents) real-time perception of Bilibili live streams:
+**Model Context Protocol (MCP)** server that gives AI agents (Pi, DeepSeek Harness, Claude, Cursor, custom agents) real-time perception and danmaku interaction for Bilibili live streams:
 
 - **Audio -> Text (Local CPU X-ASR)**: pulls pure-audio FLV streams via `ffmpeg`, decodes Chinese/English speech locally with `sherpa-onnx` + X-ASR (`segment` VAD mode or low-latency `stream` mode) — no GPU and no paid ASR API required.
 - **Live Danmaku & SuperChat**: WBI-signed Bilibili WebSocket (`blivedm` + anti-`-352` patch), merged chronologically with speech transcripts.
 - **On-Demand Video Frames**: captures downscaled JPEG frames only when requested (or optionally on an interval) to minimize cloud bandwidth.
 - **Cloud-Ready Daemon**: runs 24/7 over **Streamable HTTP** with Bearer token authentication and `/healthz` health checks, plus local **stdio** support.
 
-> Extracted from [AnoneX2/bilibot-live](https://github.com/AnoneX2/bilibot-live) with all LLM/prompt/danmaku-sending/web-panel components stripped out.
+> Extracted from [AnoneX2/bilibot-live](https://github.com/AnoneX2/bilibot-live) with all autonomous LLM/prompt/reply-engine/web-panel components stripped out, exposing live stream perception, session history, and explicit agent-driven danmaku sending via MCP.
 
 ---
 
@@ -19,12 +19,12 @@ Read-only **Model Context Protocol (MCP)** server that gives AI agents (Pi, Deep
 | `follow_room(room_id, alias="", asr_mode="", enable_periodic_frame=None)` | Add a room to this MCP server's local observation list (does NOT modify your Bilibili account follow list; persisted across restarts in `data/followed_rooms.json`). Polls while offline and starts ASR + danmaku automatically when live. |
 | `unfollow_room(room_id)` | Remove a room from this MCP server's local observation list, close `ffmpeg`/WS, save session archive, and free a slot. |
 | `list_followed_rooms()` | List all followed rooms, live/offline state, stream health, buffered counts, and your Bilibili account (`uname`/`uid`). |
-| `get_live_snapshot(room_id, window_sec=300, since_ts=0, max_danmaku=50, max_chars=6000, include_frame=False, fresh_frame=False, format="text")` | Fetch merged chronological `[主播]` + `[弹幕]`/`[SC]` timeline + `latest_ts` cursor + current account `uname`/`uid`. `format`: `text` (default, compact with viewer UIDs), `json`, or `both`. |
+| `get_live_snapshot(room_id, window_sec=300, since_ts=0, since_seq=0, max_danmaku=50, max_chars=6000, include_frame=False, fresh_frame=False, format="text")` | Fetch merged chronological `[主播]` + `[弹幕]`/`[SC]` timeline + lossless `latest_seq` / `latest_ts` cursors + current account `uname`/`uid`. `format`: `text` (default, compact with viewer UIDs), `json`, or `both`. |
 | `get_live_frame(room_id, fresh=True, return_format="image")` | Capture a JPEG frame (works on both followed and unfollowed live rooms). `return_format`: `image` (MCP `ImageContent`), `file` (saved path), or `base64` (JSON). |
 | `send_danmaku(room_id, message, reply_mid=0)` | Send a normal or `reply_mid` danmaku (requires `data/cookies.json`); returns structured `ok`, `error_code`, `retryable`, `bili_code`, and `bili_message` so agents avoid blind retry loops. |
 | `search_live_history(room_id, query="", kind="all", limit=20, order="desc")` | Substring search or `query=""` list-all by `kind` across the current live buffer; `order`: `desc` (newest first, default) or `asc` (oldest first). |
 | `list_sessions(room_id=0, query="", days=7, limit=20)` | List sessions on disk with `session_state` (`observing` \| `archived`), `streamer`, `alias`, `title`, `live_time`, `observed_*` span, and counts. |
-| `get_session_timeline(session_id, start_min=0, duration_min=30, after_ts=0, include_danmaku=False, include_super_chats=True, max_chars=8000, format="text")` | Read chronological slices of a session (`start_min` is relative to `observed_started_at`). `format`: `text` (default), `json`, or `both`. |
+| `get_session_timeline(session_id, start_min=0, duration_min=30, after_ts=0, cursor="", include_danmaku=False, include_super_chats=True, max_chars=8000, max_danmaku=80, format="text")` | Read chronological slices of a session (`start_min` is relative to `observed_started_at`). Follow `next_cursor` for lossless pagination; `counts.omitted_danmaku` reports regular danmaku capped by `max_danmaku`. `format`: `text` (default), `json`, or `both`. |
 | `search_sessions(query="", room_id=0, session_id="", kind="all", days=7, limit=30, order="desc")` | Substring search or `query=""` list-all across sessions (`order`: `desc` newest first or `asc` oldest first); returns `session_id` + `offset_min` to pair with `get_session_timeline`. |
 
 **Resources**:

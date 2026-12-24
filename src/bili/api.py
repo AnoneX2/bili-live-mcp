@@ -135,7 +135,7 @@ def classify_send_error(code: int, message: str) -> tuple[str, bool]:
     ):
         return "rate_limited", True
     if code == -1:
-        return "network_error", True
+        return "delivery_unknown", False
     return "send_rejected", False
 
 
@@ -451,8 +451,12 @@ class BiliAPI:
             data = await self._post(SEND_MSG_URL, payload)
         except BiliAPIError as exc:
             err_code, retryable = classify_send_error(exc.code, exc.message)
-            # Do not leak internal network exception strings to clients for network_error
-            safe_msg = "network/timeout error" if err_code == "network_error" else exc.message
+            # Do not leak internal network exception strings to clients for delivery_unknown
+            safe_msg = (
+                "network/timeout error; delivery outcome unknown — check live timeline before resending"
+                if err_code == "delivery_unknown"
+                else exc.message
+            )
             return SendResult(
                 ok=False,
                 error_code=err_code,

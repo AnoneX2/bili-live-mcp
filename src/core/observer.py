@@ -188,6 +188,7 @@ class RoomObserver:
         *,
         window_sec: float = 300.0,
         since_ts: Optional[float] = None,
+        since_seq: Optional[int] = None,
         max_danmaku: int = 50,
         max_chars: int = 6000,
         output_format: str = "text",
@@ -196,6 +197,7 @@ class RoomObserver:
         timeline = self._ctx.query_timeline(
             window_sec=window_sec,
             since_ts=since_ts,
+            since_seq=since_seq,
             max_danmaku=max_danmaku,
             max_chars=max_chars,
             output_format=output_format,

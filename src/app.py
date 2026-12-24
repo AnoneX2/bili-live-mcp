@@ -136,7 +136,7 @@ def cmd_check(args) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="bili-live-mcp",
-        description="Read-only Bilibili live stream perception MCP server",
+        description="Bilibili live stream perception and danmaku MCP server",
     )
     parser.add_argument("--version", action="version", version=f"bili-live-mcp {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)

@@ -222,3 +222,75 @@ def test_normalize_live_time_and_session_summary_nulls(tmp_path):
     listed = store.list_sessions(days=0, now=now)
     assert len(listed) == 1
     assert listed[0]["live_time"] is None
+
+
+def test_session_timeline_same_timestamp_cursor_and_omitted_danmaku(tmp_path):
+    cfg = Config()
+    cfg.app.data_dir = str(tmp_path / "data")
+    same_ts = 1_760_000_123.456
+    sid = "1001-20261224-020000"
+    _write_archive(
+        cfg,
+        f"{sid}.json",
+        {
+            "room_id": 1001,
+            "streamer": "主播A",
+            "title": "同毫秒分页与弹幕上限测试",
+            "started_at": same_ts - 60,
+            "ended_at": same_ts + 60,
+            "transcript": [
+                {"ts": same_ts, "text": "第一句语音内容较长用于触发分页", "duration": 1.0, "skipped": False},
+                {"ts": same_ts, "text": "第二句语音同毫秒到达不能跳过", "duration": 1.0, "skipped": False},
+                {"ts": same_ts, "text": "第三句语音同毫秒到达也要完整返回", "duration": 1.0, "skipped": False},
+            ],
+            "danmaku": [
+                {"ts": same_ts, "uname": f"水友{i}", "text": f"同毫秒弹幕{i}", "uid": 10 + i, "kind": "danmaku"}
+                for i in range(6)
+            ],
+            "super_chats": [
+                {"ts": same_ts, "uname": "金主", "text": "同毫秒SC不能被弹幕顶掉", "uid": 99, "kind": "super_chat"}
+            ],
+        },
+    )
+
+    store = SessionStore(cfg)
+    # 1. Paginate all 10 same-timestamp entries with tight max_chars using next_cursor -> zero drops, zero duplicates
+    collected: list[str] = []
+    cursor = ""
+    for _ in range(20):
+        page = store.get_session_timeline(
+            sid,
+            start_min=0,
+            duration_min=0,
+            cursor=cursor,
+            include_danmaku=True,
+            max_danmaku=50,
+            max_chars=45,
+            output_format="json",
+        )
+        collected.extend(item["text"] for item in page["items"])
+        if not page["has_more"]:
+            break
+        assert page["next_cursor"]
+        cursor = page["next_cursor"]
+
+    assert len(collected) == 10
+    assert len(set(collected)) == 10
+    assert "第二句语音同毫秒到达不能跳过" in collected
+    assert "同毫秒SC不能被弹幕顶掉" in collected
+
+    # 2. Capping max_danmaku reports omitted_danmaku count and notice without dropping speech/SC
+    capped = store.get_session_timeline(
+        sid,
+        start_min=0,
+        duration_min=0,
+        include_danmaku=True,
+        max_danmaku=2,
+        max_chars=8000,
+        output_format="both",
+    )
+    assert capped["counts"]["omitted_danmaku"] == 4
+    assert "另有 4 条普通弹幕" in capped["timeline_text"]
+    assert sum(1 for i in capped["items"] if i["kind"] == "speech") == 3
+    assert sum(1 for i in capped["items"] if i["kind"] == "super_chat") == 1
+    assert sum(1 for i in capped["items"] if i["kind"] == "danmaku") == 2

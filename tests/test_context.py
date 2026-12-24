@@ -99,3 +99,24 @@ def test_search_history_empty_query_list_all_and_export_restore():
     assert restored.regular_danmaku_count == 1
     assert restored.super_chat_count == 1
     assert restored.last_transcript_ts == 110.0
+
+
+def test_timeline_same_timestamp_lossless_since_seq():
+    cfg = Config()
+    ctx = RoomContext(cfg)
+    ts = 3000.123
+    ctx.add_danmaku("观众1", "同毫秒第一条", ts=ts, uid=1)
+    page1 = ctx.query_timeline(window_sec=0.0, output_format="json")
+    assert len(page1["items"]) == 1
+    seq1 = page1["latest_seq"]
+
+    # Two more entries arrive at the exact same millisecond timestamp
+    ctx.add_danmaku("观众2", "同毫秒第二条", ts=ts, uid=2)
+    ctx.add_transcript("同毫秒语音", ts=ts)
+
+    page2 = ctx.query_timeline(window_sec=0.0, since_seq=seq1, output_format="json")
+    assert [i["text"] for i in page2["items"]] == ["同毫秒第二条", "同毫秒语音"]
+    assert page2["latest_seq"] > seq1
+
+    page3 = ctx.query_timeline(window_sec=0.0, since_seq=page2["latest_seq"], output_format="json")
+    assert page3["items"] == []

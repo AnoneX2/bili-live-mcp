@@ -286,7 +286,7 @@ class RoomManager:
             )
         return valid
 
-    def _save_followed_rooms_sync(self, records: List[Dict[str, Any]]) -> None:
+    def _save_followed_rooms_sync(self, records: List[Dict[str, Any]]) -> bool:
         path = self._cfg.followed_rooms_path
         payload = {
             "version": 1,
@@ -295,9 +295,9 @@ class RoomManager:
         }
         data = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
         with self._state_write_lock:
-            path.parent.mkdir(parents=True, exist_ok=True)
             tmp_path: Optional[str] = None
             try:
+                path.parent.mkdir(parents=True, exist_ok=True)
                 with tempfile.NamedTemporaryFile(
                     mode="w",
                     encoding="utf-8",
@@ -312,8 +312,10 @@ class RoomManager:
                     os.fsync(f.fileno())
                 os.replace(tmp_path, path)
                 tmp_path = None
+                return True
             except OSError as exc:
                 logger.warning("保存持久化关注列表 %s 失败: %s", path, exc)
+                return False
             finally:
                 if tmp_path:
                     try:
@@ -397,12 +399,24 @@ class RoomManager:
                 "followed_at": round(float(_followed_at if _followed_at is not None else time.time()), 3),
             }
             obs.start()
+            persisted = True
             if _persist:
-                await asyncio.to_thread(self._save_followed_rooms_sync, list(self._followed_specs.values()))
+                persisted = await asyncio.to_thread(
+                    self._save_followed_rooms_sync, list(self._followed_specs.values())
+                )
 
         if wait_sec > 0:
             await obs.wait_initial_state(timeout=wait_sec)
-        return {"already_following": False, "room": obs.status()}
+        result: Dict[str, Any] = {
+            "already_following": False,
+            "persisted": persisted,
+            "room": obs.status(),
+        }
+        if not persisted:
+            result["warning"] = (
+                "failed to persist followed_rooms.json; room is active in memory only and may be lost on restart"
+            )
+        return result
 
     async def unfollow_room(self, room_id: int) -> Dict[str, Any]:
         rid = int(room_id)
@@ -418,12 +432,19 @@ class RoomManager:
             stale_keys = [k for k, v in self._alias_index.items() if v == canonical or k == rid]
             for k in stale_keys:
                 self._alias_index.pop(k, None)
-            await asyncio.to_thread(self._save_followed_rooms_sync, list(self._followed_specs.values()))
+            persisted = await asyncio.to_thread(
+                self._save_followed_rooms_sync, list(self._followed_specs.values())
+            )
 
         summary = obs.status()
         await obs.stop()
         summary["state"] = "stopped"
-        return {"stopped": True, "room": summary}
+        result: Dict[str, Any] = {"stopped": True, "persisted": persisted, "room": summary}
+        if not persisted:
+            result["warning"] = (
+                "failed to persist followed_rooms.json; room stopped in memory but may be restored on restart"
+            )
+        return result
 
     def list_rooms(self) -> List[Dict[str, Any]]:
         return [obs.status() for obs in self._observers.values()]
@@ -445,6 +466,7 @@ class RoomManager:
         *,
         window_sec: float = 300.0,
         since_ts: Optional[float] = None,
+        since_seq: Optional[int] = None,
         max_danmaku: int = 50,
         max_chars: int = 6000,
         output_format: str = "text",
@@ -457,6 +479,7 @@ class RoomManager:
         return obs.get_snapshot(
             window_sec=window_sec,
             since_ts=since_ts,
+            since_seq=since_seq,
             max_danmaku=max_danmaku,
             max_chars=max_chars,
             output_format=output_format,
@@ -582,24 +605,28 @@ class RoomManager:
             out["reply_mid"] = int(reply_mid)
 
         if res.ok:
-            logger.info("room=%s 发送弹幕成功 (reply_mid=%s): %s", canonical, reply_mid, message[:80])
+            logger.info("room=%s 发送弹幕成功 len=%d reply_mid=%s", canonical, len(message), reply_mid)
+            logger.debug("room=%s 发送弹幕正文: %s", canonical, message[:80])
             return out
 
         out["error_code"] = res.error_code
         out["error"] = res.bili_message or res.error_code
         out["retryable"] = res.retryable
+        if res.error_code == "delivery_unknown":
+            out["delivery_unknown"] = True
         out["bili_code"] = res.bili_code
         out["bili_message"] = res.bili_message
         if "\n" in message or "\r" in message:
             out["contains_newline"] = True
         logger.warning(
-            "room=%s 发送弹幕失败 code=%s retryable=%s bili_code=%s bili_msg=%s",
+            "room=%s 发送弹幕失败 code=%s retryable=%s bili_code=%s len=%d",
             canonical,
             res.error_code,
             res.retryable,
             res.bili_code,
-            res.bili_message,
+            len(message),
         )
+        logger.debug("room=%s 发送弹幕失败详情 bili_msg=%s", canonical, res.bili_message)
         return out
 
     def search_history(

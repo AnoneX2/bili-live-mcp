@@ -74,7 +74,7 @@ def test_classify_send_error_cases():
     assert classify_send_error(10030, "msg in 1s") == ("rate_limited", True)
     assert classify_send_error(0, "msg repeat") == ("rate_limited", True)
     assert classify_send_error(-352, "风控拦截") == ("risk_control", False)
-    assert classify_send_error(-1, "timeout") == ("network_error", True)
+    assert classify_send_error(-1, "timeout") == ("delivery_unknown", False)
     assert classify_send_error(19999, "其他错误") == ("send_rejected", False)
 
 
@@ -191,3 +191,41 @@ async def test_account_identity_and_viewer_uid_exposed(tmp_path):
     assert tl_json["items"][0]["sender"] == "观众甲"
     assert tl_json["items"][0]["sender_uid"] == 55555
     assert tl_json["items"][0]["reply_mid"] == 123456
+
+
+@pytest.mark.asyncio
+async def test_send_danmaku_delivery_unknown_and_no_plaintext_in_info_logs(tmp_path, caplog):
+    import logging
+
+    secret_msg = "私密测试弹幕_DO_NOT_LOG_AT_INFO"
+    api = _StubSendAPI(SendResult(ok=True))
+    cfg, mgr = _make_mgr(tmp_path, api)
+    mcp = create_mcp_server(mgr, cfg)
+
+    with caplog.at_level(logging.INFO, logger="core.manager"):
+        ok_res = json.loads(
+            _blocks(await mcp.call_tool("send_danmaku", {"room_id": 777, "message": secret_msg}))[0].text
+        )
+    assert ok_res["ok"] is True
+    info_logs = "\n".join(r.getMessage() for r in caplog.records if r.levelno >= logging.INFO)
+    assert secret_msg not in info_logs
+
+    # Simulated post-send timeout -> delivery_unknown, retryable=False
+    api.next_result = SendResult(
+        ok=False,
+        error_code="delivery_unknown",
+        retryable=False,
+        bili_code=-1,
+        bili_message="network/timeout error; delivery outcome unknown — check live timeline before resending",
+    )
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="core.manager"):
+        unk = json.loads(
+            _blocks(await mcp.call_tool("send_danmaku", {"room_id": 777, "message": secret_msg}))[0].text
+        )
+    assert unk["ok"] is False
+    assert unk["error_code"] == "delivery_unknown"
+    assert unk["retryable"] is False
+    assert unk["delivery_unknown"] is True
+    fail_logs = "\n".join(r.getMessage() for r in caplog.records if r.levelno >= logging.INFO)
+    assert secret_msg not in fail_logs

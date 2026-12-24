@@ -444,3 +444,128 @@ def test_f08_save_cookies_atomic_and_no_tmp_leftover(tmp_path):
     assert cookie_path.is_file()
     assert load_cookies(cookie_path) == {"SESSDATA": "abc", "bili_jct": "def", "DedeUserID": "123"}
     assert list(cookie_path.parent.glob("*.tmp")) == []
+
+
+# ---------------------------------------------------------------- F-10 / F-11 / F-12 / F-03 (Review Round 3)
+
+
+@pytest.mark.asyncio
+async def test_f10_non_loopback_without_allowlist_blocks_cross_origin(tmp_path):
+    cfg, mgr = _make_mgr(tmp_path, host="0.0.0.0", token="secret-tok", allowed_hosts=[])
+    app = build_http_app(mgr, cfg, warmup_asr=False)
+
+    async with app._app.router.lifespan_context(app._app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8766") as client:
+            base_headers = {
+                "Authorization": "Bearer secret-tok",
+                "Accept": "application/json, text/event-stream",
+                "Content-Type": "application/json",
+            }
+            # Normal MCP client without Origin header succeeds
+            r_no_origin = await client.post("/mcp", headers=base_headers, json=_init_body())
+            assert r_no_origin.status_code == 200
+
+            # Cross-origin browser request rejected with 403
+            r_evil = await client.post(
+                "/mcp",
+                headers={**base_headers, "Origin": "https://evil.attacker.example"},
+                json=_init_body(),
+            )
+            assert r_evil.status_code == 403
+            body = r_evil.json()
+            assert body["ok"] is False
+            assert body["error_code"] == "forbidden_origin"
+
+            # Same-origin request succeeds
+            r_same = await client.post(
+                "/mcp",
+                headers={**base_headers, "Origin": "http://127.0.0.1:8766"},
+                json=_init_body(),
+            )
+            assert r_same.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_f11_frame_file_write_error_returns_sanitized_payload(tmp_path, monkeypatch):
+    from src.live.video import Frame
+
+    cfg, mgr = _make_mgr(tmp_path)
+
+    async def _fake_get_frame(_rid, *, fresh=True, timeout=10.0):
+        return Frame(jpeg=b"\xff\xd8FAKE\xff\xd9", ts=1000.0, width=320, height=180), {
+            "ok": True,
+            "room_id": 777,
+            "width": 320,
+            "height": 180,
+            "bytes": 10,
+        }
+
+    def _boom(_path, _data):
+        raise OSError("disk full at /var/secret/frames")
+
+    monkeypatch.setattr(mgr, "get_frame", _fake_get_frame)
+    monkeypatch.setattr("src.mcp_server._write_bytes_atomic", _boom)
+
+    mcp = create_mcp_server(mgr, cfg)
+    out = json.loads(
+        _blocks(await mcp.call_tool("get_live_frame", {"room_id": 777, "return_format": "file"}))[0].text
+    )
+    assert out["ok"] is False
+    assert out["error_code"] == "internal_error"
+    assert out["retryable"] is False
+    assert "/var/secret" not in out["error"]
+
+
+@pytest.mark.asyncio
+async def test_f03_persistence_failure_reports_persisted_false_and_warning(tmp_path, monkeypatch):
+    from src.bili.api import RoomInfo
+
+    class _OkAPI:
+        uid = 0
+        uname = ""
+
+        async def room_init(self, rid):
+            return RoomInfo(room_id=rid, uid=1, live_status=0)
+
+    class _StubObs:
+        def __init__(self, c, spec, **_kw):
+            self.room_id = spec.room_id
+            self.input_room_id = spec.room_id
+            self.state = "offline"
+
+        def start(self):
+            pass
+
+        async def wait_initial_state(self, timeout=2.5):
+            pass
+
+        async def stop(self):
+            self.state = "stopped"
+
+        def status(self):
+            return {"room_id": self.room_id, "state": self.state}
+
+    cfg, mgr = _make_mgr(tmp_path, api=_OkAPI())
+    monkeypatch.setattr("src.core.manager.RoomObserver", _StubObs)
+    monkeypatch.setattr(mgr, "_save_followed_rooms_sync", lambda _records: False)
+
+    res_follow = await mgr.follow_room(12345, wait_sec=0.0)
+    assert res_follow["persisted"] is False
+    assert "warning" in res_follow
+
+    res_unfollow = await mgr.unfollow_room(12345)
+    assert res_unfollow["stopped"] is True
+    assert res_unfollow["persisted"] is False
+    assert "warning" in res_unfollow
+
+
+def test_f12_config_type_validation_reports_clean_errors():
+    cfg = Config()
+    cfg.mcp.port = True  # type: ignore[assignment]
+    cfg.mcp.allowed_hosts = [123, ""]  # type: ignore[list-item]
+    cfg.app.max_concurrent_rooms = "three"  # type: ignore[assignment]
+    errors = cfg.validate()
+    assert any("mcp.port" in e for e in errors)
+    assert any("mcp.allowed_hosts" in e for e in errors)
+    assert any("app.max_concurrent_rooms" in e for e in errors)

@@ -308,6 +308,7 @@ class SessionStore:
         start_min: float = 0.0,
         duration_min: float = 30.0,
         after_ts: float = 0.0,
+        cursor: str = "",
         include_danmaku: bool = False,
         include_super_chats: bool = True,
         max_chars: int = 8000,
@@ -327,6 +328,21 @@ class SessionStore:
             raise ValueError("max_chars must be >= 1")
         if max_danmaku < 0:
             raise ValueError("max_danmaku must be >= 0")
+
+        cursor_key: Optional[tuple[float, int]] = None
+        clean_cursor = (cursor or "").strip()
+        if clean_cursor:
+            parts = clean_cursor.split(":")
+            if len(parts) != 2:
+                raise ValueError("invalid cursor format (expected '<ts>:<seq>')")
+            try:
+                c_ts = float(parts[0])
+                c_seq = int(parts[1])
+            except ValueError as exc:
+                raise ValueError("invalid cursor format (expected '<ts>:<seq>')") from exc
+            if c_ts < 0 or c_seq < 0:
+                raise ValueError("cursor values must be non-negative")
+            cursor_key = (c_ts, c_seq)
 
         start_min = min(float(start_min), 1440.0)
         duration_min = min(float(duration_min), 1440.0)
@@ -350,29 +366,35 @@ class SessionStore:
         win_start = base_ts + start_min * 60.0 if base_ts > 0 else 0.0
         win_end = (win_start + duration_min * 60.0) if (base_ts > 0 and duration_min > 0) else 0.0
 
-        in_window: List[Dict[str, Any]] = []
+        in_window: List[tuple[int, Dict[str, Any]]] = []
         has_later_entries = False
-        for entry in entries:
+        for seq, entry in enumerate(entries):
             ts = entry["ts"]
-            if after_ts > 0 and ts <= after_ts:
+            if cursor_key is not None:
+                if (ts, seq) <= cursor_key:
+                    continue
+            elif after_ts > 0 and ts <= after_ts:
                 continue
             if win_start > 0 and ts < win_start:
                 continue
             if win_end > 0 and ts >= win_end:
                 has_later_entries = True
                 continue
-            in_window.append(entry)
+            in_window.append((seq, entry))
 
         picked: List[Dict[str, Any]] = []
         lines: List[str] = []
         chars = 0
         dm_count = 0
+        omitted_danmaku = 0
         truncated = False
         first_dropped_ts: Optional[float] = None
+        last_picked_seq: Optional[int] = None
 
-        for entry in in_window:
+        for seq, entry in in_window:
             is_dm = entry["kind"] == "danmaku"
             if is_dm and dm_count >= max_danmaku:
+                omitted_danmaku += 1
                 continue
             offset_min = max(0.0, (entry["ts"] - base_ts) / 60.0) if base_ts > 0 else 0.0
             tag_offset = f"+{int(offset_min)}m"
@@ -392,20 +414,28 @@ class SessionStore:
             picked.append({**entry, "offset_min": round(offset_min, 2)})
             lines.append(line)
             chars += cost
+            last_picked_seq = seq
             if is_dm:
                 dm_count += 1
 
         next_start_min: Optional[float] = None
         next_after_ts: Optional[float] = None
+        next_cursor: Optional[str] = None
         if truncated and picked:
             next_after_ts = picked[-1]["ts"]
+            if last_picked_seq is not None:
+                next_cursor = f"{picked[-1]['ts']}:{last_picked_seq}"
             if first_dropped_ts is not None and base_ts > 0:
                 next_start_min = round(max(start_min, (first_dropped_ts - base_ts) / 60.0), 2)
         elif has_later_entries and duration_min > 0:
             next_start_min = round(start_min + duration_min, 2)
 
+        if omitted_danmaku > 0:
+            lines.append(
+                f"...（本时间片另有 {omitted_danmaku} 条普通弹幕因 max_danmaku={max_danmaku} 上限未展示，可调大 max_danmaku 或缩小 duration_min 查看）"
+            )
         if truncated:
-            lines.append("...（本时间片因字数预算截断，请传入 next_after_ts 或 next_start_min 继续向后读取）")
+            lines.append("...（本时间片因字数预算截断，请优先传入 next_cursor 或 next_after_ts / next_start_min 继续向后读取）")
 
         out: Dict[str, Any] = {
             "session": summary,
@@ -414,6 +444,7 @@ class SessionStore:
                 "start_min": start_min,
                 "duration_min": duration_min,
                 "after_ts": after_ts or None,
+                "cursor": clean_cursor or None,
                 "include_danmaku": include_danmaku,
                 "include_super_chats": include_super_chats,
             },
@@ -421,9 +452,11 @@ class SessionStore:
             "has_more": bool(truncated or has_later_entries),
             "next_start_min": next_start_min,
             "next_after_ts": next_after_ts,
+            "next_cursor": next_cursor,
             "counts": {
                 "returned": len(picked),
                 "matched_in_window": len(in_window),
+                "omitted_danmaku": omitted_danmaku,
                 "total_filtered_entries": len(entries),
             },
         }

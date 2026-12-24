@@ -20,6 +20,7 @@ class TranscriptLine:
     text: str
     duration: float = 0.0
     skipped: bool = False
+    seq: int = 0
 
 
 @dataclass
@@ -30,6 +31,7 @@ class DanmakuLine:
     uid: int = 0
     kind: str = "danmaku"  # danmaku | super_chat
     reply_mid: int = 0
+    seq: int = 0
 
 
 _ONE_LINE_WS = re.compile(r"\s+")
@@ -54,6 +56,11 @@ class RoomContext:
         self.started_at: float = time.time()
         self.last_transcript_ts: float = 0.0
         self.last_danmaku_ts: float = 0.0
+        self._next_seq: int = 0
+
+    def _alloc_seq(self) -> int:
+        self._next_seq += 1
+        return self._next_seq
 
     # ---------------------------------------------------------- Write
 
@@ -66,7 +73,7 @@ class RoomContext:
     ) -> None:
         ts = ts or time.time()
         self.transcript.append(
-            TranscriptLine(ts=ts, text=text, duration=duration, skipped=skipped)
+            TranscriptLine(ts=ts, text=text, duration=duration, skipped=skipped, seq=self._alloc_seq())
         )
         if not skipped and text:
             self.last_transcript_ts = max(self.last_transcript_ts, ts)
@@ -82,7 +89,13 @@ class RoomContext:
     ) -> None:
         ts = ts or time.time()
         line = DanmakuLine(
-            ts=ts, uname=uname, text=text, uid=uid, kind=kind, reply_mid=int(reply_mid or 0)
+            ts=ts,
+            uname=uname,
+            text=text,
+            uid=uid,
+            kind=kind,
+            reply_mid=int(reply_mid or 0),
+            seq=self._alloc_seq(),
         )
         if kind == "super_chat":
             self.super_chats.append(line)
@@ -113,24 +126,31 @@ class RoomContext:
         *,
         window_sec: float = 300.0,
         since_ts: Optional[float] = None,
+        since_seq: Optional[int] = None,
         now: Optional[float] = None,
         streamer: str = "",
     ) -> List[Dict[str, Any]]:
         now = now if now is not None else time.time()
+        use_seq = since_seq is not None and int(since_seq) > 0
+        seq_cut = int(since_seq) if use_seq else 0
         cutoff = 0.0
-        if since_ts is not None and since_ts > 0:
-            cutoff = float(since_ts)
-        elif window_sec > 0:
-            cutoff = now - float(window_sec)
+        if not use_seq:
+            if since_ts is not None and since_ts > 0:
+                cutoff = float(since_ts)
+            elif window_sec > 0:
+                cutoff = now - float(window_sec)
 
-        strict = since_ts is not None and since_ts > 0
+        strict = (not use_seq) and since_ts is not None and since_ts > 0
         speech_sender = _one_line(streamer) or "主播"
         entries: List[Dict[str, Any]] = []
 
         for line in self.transcript:
             if line.skipped or not line.text:
                 continue
-            if strict:
+            if use_seq:
+                if line.seq <= seq_cut:
+                    continue
+            elif strict:
                 if line.ts <= cutoff:
                     continue
             elif line.ts < cutoff:
@@ -140,6 +160,7 @@ class RoomContext:
                 continue
             entries.append(
                 {
+                    "seq": line.seq,
                     "ts": round(line.ts, 3),
                     "time": format_timestamp(line.ts, "%H:%M:%S"),
                     "kind": "speech",
@@ -149,7 +170,10 @@ class RoomContext:
             )
 
         for dm in (*self.danmaku, *self.super_chats):
-            if strict:
+            if use_seq:
+                if dm.seq <= seq_cut:
+                    continue
+            elif strict:
                 if dm.ts <= cutoff:
                     continue
             elif dm.ts < cutoff:
@@ -159,6 +183,7 @@ class RoomContext:
                 continue
             kind = "super_chat" if dm.kind == "super_chat" else "danmaku"
             item: Dict[str, Any] = {
+                "seq": dm.seq,
                 "ts": round(dm.ts, 3),
                 "time": format_timestamp(dm.ts, "%H:%M:%S"),
                 "kind": kind,
@@ -171,7 +196,7 @@ class RoomContext:
                 item["reply_mid"] = dm.reply_mid
             entries.append(item)
 
-        entries.sort(key=lambda item: item["ts"])
+        entries.sort(key=lambda item: (item["ts"], item["seq"]))
         return entries
 
     @staticmethod
@@ -192,6 +217,7 @@ class RoomContext:
         *,
         window_sec: float = 300.0,
         since_ts: Optional[float] = None,
+        since_seq: Optional[int] = None,
         max_danmaku: int = 50,
         max_chars: int = 6000,
         output_format: str = "text",  # text | json | both
@@ -207,12 +233,18 @@ class RoomContext:
             raise ValueError("max_danmaku must be >= 0")
         if window_sec < 0:
             raise ValueError("window_sec must be >= 0")
+        if since_seq is not None and int(since_seq) < 0:
+            raise ValueError("since_seq must be >= 0")
 
         max_chars = min(int(max_chars), 50000)
         max_danmaku = min(int(max_danmaku), 500)
 
         all_entries = self._collect_entries(
-            window_sec=window_sec, since_ts=since_ts, now=now, streamer=streamer
+            window_sec=window_sec,
+            since_ts=since_ts,
+            since_seq=since_seq,
+            now=now,
+            streamer=streamer,
         )
         total_matched = len(all_entries)
 
@@ -238,11 +270,16 @@ class RoomContext:
             (e["ts"] for e in picked),
             default=float(since_ts or max(self.last_transcript_ts, self.last_danmaku_ts, 0.0)),
         )
+        latest_seq = max(
+            (e["seq"] for e in picked),
+            default=int(since_seq if (since_seq is not None and int(since_seq) > 0) else self._next_seq),
+        )
 
         out: Dict[str, Any] = {
             "format": output_format,
             "omitted": omitted,
             "latest_ts": latest_ts,
+            "latest_seq": latest_seq,
             "counts": {
                 "returned": len(picked),
                 "matched": total_matched,
@@ -368,6 +405,7 @@ class RoomContext:
                         text=str(item["text"]),
                         duration=float(item.get("duration") or 0.0),
                         skipped=bool(item.get("skipped")),
+                        seq=self._alloc_seq(),
                     )
                 )
                 restored += 1
@@ -383,6 +421,7 @@ class RoomContext:
                     uid=int(item.get("uid") or item.get("sender_uid") or 0),
                     kind=kind,
                     reply_mid=int(item.get("reply_mid") or 0),
+                    seq=self._alloc_seq(),
                 )
                 if kind == "super_chat":
                     self.super_chats.append(line)
@@ -400,6 +439,7 @@ class RoomContext:
                         text=str(item["text"]),
                         uid=int(item.get("uid") or item.get("sender_uid") or 0),
                         kind="super_chat",
+                        seq=self._alloc_seq(),
                     )
                 )
                 restored += 1

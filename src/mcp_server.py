@@ -8,9 +8,13 @@ import base64
 import hmac
 import json
 import math
+import os
+import tempfile
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
+from urllib.parse import urlparse
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
@@ -223,11 +227,94 @@ def build_transport_security(cfg: Config) -> TransportSecuritySettings:
         )
 
     logger.info(
-        "Non-loopback bind (%s) without BILI_MCP_ALLOWED_HOSTS: Host allowlist disabled for reverse-proxy compatibility; "
-        "set BILI_MCP_ALLOWED_HOSTS=your.domain.com for strict Host/Origin enforcement.",
+        "Non-loopback bind (%s) without BILI_MCP_ALLOWED_HOSTS: Host allowlist disabled for reverse-proxy compatibility "
+        "(cross-origin browser requests are still rejected by OriginGuardMiddleware); "
+        "set BILI_MCP_ALLOWED_HOSTS=your.domain.com for strict Host/Origin allowlist enforcement.",
         cfg.mcp.host,
     )
     return TransportSecuritySettings(enable_dns_rebinding_protection=False)
+
+
+def _normalize_host_port(host_port: str, scheme: str = "") -> str:
+    val = (host_port or "").strip().lower()
+    if scheme == "http" and val.endswith(":80"):
+        return val[:-3]
+    if scheme == "https" and val.endswith(":443"):
+        return val[:-4]
+    return val
+
+
+class OriginGuardMiddleware:
+    """Reject cross-origin browser requests when Host allowlist is not explicitly configured."""
+
+    def __init__(self, app: ASGIApp, skip_paths: Sequence[str] = ("/healthz",)):
+        self._app = app
+        self._skip = set(skip_paths)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self._app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        if path in self._skip:
+            await self._app(scope, receive, send)
+            return
+
+        origin = ""
+        host = ""
+        for key, value in scope.get("headers") or ():
+            low = key.lower()
+            if low == b"origin":
+                origin = value.decode("latin-1").strip()
+            elif low == b"host":
+                host = value.decode("latin-1").strip()
+
+        if origin:
+            parsed = urlparse(origin)
+            origin_scheme = (parsed.scheme or "").lower()
+            origin_netloc = _normalize_host_port(parsed.netloc, origin_scheme)
+            req_host = _normalize_host_port(host, origin_scheme)
+            if not origin_netloc or not req_host or origin_netloc != req_host:
+                logger.warning("HTTP 403 cross-origin request rejected origin=%s host=%s", origin, host)
+                resp = JSONResponse(
+                    {
+                        "ok": False,
+                        "error_code": "forbidden_origin",
+                        "error": "Cross-origin request rejected; configure BILI_MCP_ALLOWED_HOSTS if browser access is intended",
+                        "retryable": False,
+                    },
+                    status_code=403,
+                )
+                await resp(scope, receive, send)
+                return
+
+        await self._app(scope, receive, send)
+
+
+def _write_bytes_atomic(out_path: Path, data: bytes) -> None:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(out_path.parent),
+            prefix=f".{out_path.stem}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = f.name
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, out_path)
+        tmp_path = None
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 class RequestLogMiddleware:
@@ -444,7 +531,8 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
         description=(
             "Get the latest live context for a followed room: room metadata plus a chronological "
             "timeline merging streamer speech transcripts and audience danmaku/SuperChat, plus your account (uname/uid). "
-            "Pass since_ts from the previous response's latest_ts for incremental polling (saves tokens). "
+            "Pass since_seq from the previous response's latest_seq (lossless, immune to same-millisecond collisions) "
+            "or since_ts from latest_ts for incremental polling (saves tokens). "
             "format: 'text' (default, compact timeline_text with viewer uids), 'json' (structured items only), or 'both'. "
             "Defaults include_frame=false for text-only agents; set include_frame=true to also attach a JPEG frame."
         ),
@@ -453,6 +541,7 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
         room_id: int,
         window_sec: float = 300.0,
         since_ts: float = 0.0,
+        since_seq: int = 0,
         max_danmaku: int = 50,
         max_chars: int = 6000,
         include_frame: bool = False,
@@ -464,6 +553,9 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
             rid = _validate_room_id(room_id, required=True)
             w_sec = _validate_bounded_float("window_sec", window_sec, min_val=0.0, max_val=MAX_WINDOW_SEC)
             s_ts = _validate_non_negative_ts("since_ts", since_ts)
+            s_seq = int(since_seq)
+            if s_seq < 0:
+                raise ValueError("since_seq must be >= 0")
             m_dm = _validate_bounded_int("max_danmaku", max_danmaku, min_val=0, max_val=MAX_DANMAKU_CEILING)
             m_ch = _validate_bounded_int("max_chars", max_chars, min_val=1, max_val=MAX_CHARS_CEILING)
             fmt = (format or "text").strip().lower()
@@ -473,6 +565,7 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
                 rid,
                 window_sec=w_sec,
                 since_ts=s_ts if s_ts > 0 else None,
+                since_seq=s_seq if s_seq > 0 else None,
                 max_danmaku=m_dm,
                 max_chars=m_ch,
                 output_format=fmt,
@@ -571,11 +664,15 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
 
         meta["captured_at"] = format_timestamp(frame.ts, "%Y-%m-%d %H:%M:%S")
         if fmt == "file":
-            out_dir = cfg.data_path / "frames"
-            out_dir.mkdir(parents=True, exist_ok=True)
-            out_path = out_dir / f"{meta['room_id']}-latest.jpg"
-            await asyncio.to_thread(out_path.write_bytes, frame.jpeg)
-            meta["file_path"] = str(out_path)
+            try:
+                out_dir = cfg.data_path / "frames"
+                out_path = out_dir / f"{meta['room_id']}-latest.jpg"
+                await asyncio.to_thread(_write_bytes_atomic, out_path, frame.jpeg)
+                meta["file_path"] = str(out_path)
+            except Exception as exc:  # noqa: BLE001
+                err = _error_payload("get_live_frame", exc, room_id=meta.get("room_id", rid))
+                _log_tool_done("get_live_frame", t0, ok=False, room_id=meta.get("room_id", rid), error=err.get("error_code"))
+                return [TextContent(type="text", text=_json_text(err))]
             _log_tool_done("get_live_frame", t0, ok=True, room_id=meta["room_id"], fmt="file", bytes=len(frame.jpeg))
             return [TextContent(type="text", text=_json_text(meta))]
 
@@ -599,8 +696,9 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
             "Supports normal danmaku (reply_mid=0) or replying to a specific viewer by passing their uid as reply_mid "
             "(available in get_live_snapshot items). Note: Bilibili's normal danmaku length limit is typically ~30 characters "
             "(varies by account/medal), and single-line text is recommended. "
-            "Always inspect 'ok', 'error_code', and 'retryable' in the response; do NOT retry when retryable is false "
-            "(e.g. room_muted, word_blocked_anchor, word_blocked_platform, message_too_long, not_logged_in, risk_control)."
+            "Always inspect 'ok', 'error_code', and 'retryable' in the response; do NOT blindly retry when retryable is false "
+            "(e.g. room_muted, word_blocked_anchor, word_blocked_platform, message_too_long, not_logged_in, risk_control, "
+            "or delivery_unknown where a network timeout occurred and Bilibili may have already received the message)."
         ),
     )
     async def send_danmaku(
@@ -702,7 +800,9 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
             "start_min is measured relative to that session's observed_started_at (NOT wall clock), so always pair "
             "offset_min from search_sessions with its exact session_id. "
             "format: 'text' (default, compact timeline_text only to save tokens), 'json' (structured items; sender_uid is included on non-anonymous danmaku/super_chat items), or 'both'. "
-            "Defaults to speech + SuperChats (include_danmaku=false); follow next_after_ts / next_start_min when has_more=true."
+            "Defaults to speech + SuperChats (include_danmaku=false); max_danmaku caps regular danmaku shown per slice "
+            "(omitted count is reported in counts.omitted_danmaku without dropping speech/SC). "
+            "When has_more=true, prefer passing cursor=next_cursor (lossless across identical timestamps) or next_after_ts / next_start_min."
         ),
     )
     async def get_session_timeline(
@@ -710,6 +810,7 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
         start_min: float = 0.0,
         duration_min: float = 30.0,
         after_ts: float = 0.0,
+        cursor: str = "",
         include_danmaku: bool = False,
         include_super_chats: bool = True,
         max_chars: int = 8000,
@@ -733,6 +834,7 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
                 start_min=s_min,
                 duration_min=d_min,
                 after_ts=a_ts,
+                cursor=cursor,
                 include_danmaku=include_danmaku,
                 include_super_chats=include_super_chats,
                 max_chars=m_ch,
@@ -856,6 +958,8 @@ def build_http_app(manager: RoomManager, cfg: Config, *, warmup_asr: bool = True
 
     mcp = create_mcp_server(manager, cfg)
     inner_app: Starlette = mcp.streamable_http_app()
+    if not is_loopback_host(cfg.mcp.host) and not cfg.mcp.allowed_hosts:
+        inner_app.add_middleware(OriginGuardMiddleware)
     inner_app.add_middleware(RequestLogMiddleware)
 
     @asynccontextmanager
