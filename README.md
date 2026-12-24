@@ -16,7 +16,7 @@ Read-only **Model Context Protocol (MCP)** server that gives AI agents (Pi, Deep
 | Tool | Purpose |
 |---|---|
 | `get_room_info(room_id)` | Lightweight metadata lookup (online status, title, streamer, area, viewer count, `live_time` or `null` when offline) without following or starting streams. |
-| `follow_room(room_id, alias="", asr_mode="", enable_periodic_frame=None)` | Add a room to this MCP server's local observation list (does NOT modify your Bilibili account follow list). Polls while offline and starts ASR + danmaku automatically when live. |
+| `follow_room(room_id, alias="", asr_mode="", enable_periodic_frame=None)` | Add a room to this MCP server's local observation list (does NOT modify your Bilibili account follow list; persisted across restarts in `data/followed_rooms.json`). Polls while offline and starts ASR + danmaku automatically when live. |
 | `unfollow_room(room_id)` | Remove a room from this MCP server's local observation list, close `ffmpeg`/WS, save session archive, and free a slot. |
 | `list_followed_rooms()` | List all followed rooms, live/offline state, stream health, buffered counts, and your Bilibili account (`uname`/`uid`). |
 | `get_live_snapshot(room_id, window_sec=300, since_ts=0, max_danmaku=50, max_chars=6000, include_frame=False, fresh_frame=False, format="text")` | Fetch merged chronological `[主播]` + `[弹幕]`/`[SC]` timeline + `latest_ts` cursor + current account `uname`/`uid`. `format`: `text` (default, compact with viewer UIDs), `json`, or `both`. |

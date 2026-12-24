@@ -166,6 +166,10 @@ class Config:
     def cookie_path(self) -> Path:
         return self.path(self.bili.cookie_file)
 
+    @property
+    def followed_rooms_path(self) -> Path:
+        return self.data_path / "followed_rooms.json"
+
     def ensure_dirs(self) -> None:
         for p in (self.data_path, self.log_path, self.path(self.asr.xasr_model_dir)):
             p.mkdir(parents=True, exist_ok=True)

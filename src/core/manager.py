@@ -4,6 +4,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import os
+import tempfile
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -51,7 +55,9 @@ class RoomManager:
         self._api: Optional[BiliAPI] = None
         self._observers: Dict[int, RoomObserver] = {}
         self._alias_index: Dict[int, int] = {}  # short_room_id -> canonical room_id
+        self._followed_specs: Dict[int, Dict[str, Any]] = {}
         self._lock = asyncio.Lock()
+        self._state_write_lock = threading.Lock()
         self._stop = asyncio.Event()
         self._bg_tasks: List[asyncio.Task] = []
         self._started = False
@@ -112,22 +118,59 @@ class RoomManager:
         if self._cfg.app.idle_unfollow_sec > 0:
             self._bg_tasks.append(asyncio.create_task(self._idle_reaper_loop(), name="idle-reaper"))
 
+        # Restore startup rooms: explicit config/env rooms first, then persisted followed_rooms.json
+        saved_entries = await asyncio.to_thread(self._load_followed_rooms_sync)
+        startup_entries: List[Dict[str, Any]] = []
+        seen_ids: set[int] = set()
         for spec in self._cfg.active_rooms():
+            rid = int(spec.room_id)
+            if rid in seen_ids:
+                continue
+            seen_ids.add(rid)
+            startup_entries.append(
+                {
+                    "room_id": rid,
+                    "alias": spec.alias,
+                    "asr_mode": spec.asr_mode,
+                    "enable_periodic_frame": spec.enable_periodic_frame,
+                    "source": "config",
+                }
+            )
+        for entry in saved_entries:
+            rid = int(entry["room_id"])
+            input_rid = int(entry.get("input_room_id") or rid)
+            if rid in seen_ids or input_rid in seen_ids:
+                continue
+            seen_ids.add(rid)
+            seen_ids.add(input_rid)
+            startup_entries.append({**entry, "source": "persisted"})
+
+        restored_from_disk = 0
+        for entry in startup_entries:
             try:
-                await self.follow_room(
-                    spec.room_id,
-                    alias=spec.alias,
-                    asr_mode=spec.asr_mode,
-                    enable_periodic_frame=spec.enable_periodic_frame,
+                res = await self.follow_room(
+                    int(entry["room_id"]),
+                    alias=str(entry.get("alias") or ""),
+                    asr_mode=entry.get("asr_mode"),
+                    enable_periodic_frame=entry.get("enable_periodic_frame"),
                     wait_sec=0.0,
+                    _persist=False,
+                    _followed_at=entry.get("followed_at"),
+                    _input_room_id=entry.get("input_room_id"),
                 )
+                if entry.get("source") == "persisted" and not res.get("already_following"):
+                    restored_from_disk += 1
+            except RoomLimitError as exc:
+                logger.warning("启动恢复房间达到并发上限，停止恢复剩余房间: %s", exc)
+                break
             except Exception as exc:  # noqa: BLE001
-                logger.error("启动预配房间 %s 失败: %s", spec.display(), exc)
+                logger.error("启动恢复房间 %s 失败: %s", entry.get("room_id"), exc)
 
         logger.info(
-            "RoomManager 已启动（login=%s, pre_followed=%d, max_rooms=%d）",
+            "RoomManager 已启动（login=%s, followed=%d, restored=%d, max_rooms=%d）",
             f"{uname}({mid})" if is_login else "anonymous",
             len(self._observers),
+            restored_from_disk,
             self._cfg.app.max_concurrent_rooms,
         )
 
@@ -150,6 +193,7 @@ class RoomManager:
         observers = list(self._observers.values())
         self._observers.clear()
         self._alias_index.clear()
+        self._followed_specs.clear()
         if observers:
             await asyncio.gather(*(obs.stop() for obs in observers), return_exceptions=True)
 
@@ -190,6 +234,93 @@ class RoomManager:
             "is_followed": obs is not None,
         }
 
+    # ---------------------------------------------------------------- Followed Rooms Persistence
+
+    def _load_followed_rooms_sync(self) -> List[Dict[str, Any]]:
+        path = self._cfg.followed_rooms_path
+        if not path.is_file():
+            return []
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("读取持久化关注列表 %s 失败: %s", path, exc)
+            return []
+        if not isinstance(raw, dict):
+            return []
+        items = raw.get("rooms")
+        if not isinstance(items, list):
+            return []
+        valid: List[Dict[str, Any]] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            try:
+                rid = int(item.get("room_id") or 0)
+            except (TypeError, ValueError):
+                continue
+            if rid <= 0:
+                continue
+            mode = item.get("asr_mode")
+            if mode not in (None, "stream", "segment"):
+                mode = None
+            periodic = item.get("enable_periodic_frame")
+            if periodic is not None and not isinstance(periodic, bool):
+                periodic = None
+            try:
+                input_rid = int(item.get("input_room_id") or rid)
+            except (TypeError, ValueError):
+                input_rid = rid
+            try:
+                followed_at = float(item["followed_at"]) if item.get("followed_at") is not None else None
+            except (TypeError, ValueError):
+                followed_at = None
+            valid.append(
+                {
+                    "room_id": rid,
+                    "input_room_id": input_rid if input_rid > 0 else rid,
+                    "alias": str(item.get("alias") or "").strip()[:64],
+                    "asr_mode": mode,
+                    "enable_periodic_frame": periodic,
+                    "followed_at": followed_at,
+                }
+            )
+        return valid
+
+    def _save_followed_rooms_sync(self, records: List[Dict[str, Any]]) -> None:
+        path = self._cfg.followed_rooms_path
+        payload = {
+            "version": 1,
+            "updated_at": round(time.time(), 3),
+            "rooms": records,
+        }
+        data = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+        with self._state_write_lock:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path: Optional[str] = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=str(path.parent),
+                    prefix=".followed_rooms.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as f:
+                    tmp_path = f.name
+                    f.write(data)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, path)
+                tmp_path = None
+            except OSError as exc:
+                logger.warning("保存持久化关注列表 %s 失败: %s", path, exc)
+            finally:
+                if tmp_path:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+
     # ---------------------------------------------------------------- Follow / Unfollow
 
     async def follow_room(
@@ -200,6 +331,9 @@ class RoomManager:
         asr_mode: Optional[str] = None,
         enable_periodic_frame: Optional[bool] = None,
         wait_sec: float = 2.5,
+        _persist: bool = True,
+        _followed_at: Optional[float] = None,
+        _input_room_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         rid = int(room_id)
         if rid <= 0:
@@ -249,10 +383,22 @@ class RoomManager:
                 session=self._session,
                 asr=self._asr,
             )
-            obs.input_room_id = rid
+            orig_input_rid = int(_input_room_id) if (_input_room_id and int(_input_room_id) > 0) else rid
+            obs.input_room_id = orig_input_rid
             self._observers[canonical] = obs
             self._alias_index[rid] = canonical
+            self._alias_index[orig_input_rid] = canonical
+            self._followed_specs[canonical] = {
+                "room_id": canonical,
+                "input_room_id": orig_input_rid,
+                "alias": alias or "",
+                "asr_mode": asr_mode,
+                "enable_periodic_frame": enable_periodic_frame,
+                "followed_at": round(float(_followed_at if _followed_at is not None else time.time()), 3),
+            }
             obs.start()
+            if _persist:
+                await asyncio.to_thread(self._save_followed_rooms_sync, list(self._followed_specs.values()))
 
         if wait_sec > 0:
             await obs.wait_initial_state(timeout=wait_sec)
@@ -267,9 +413,12 @@ class RoomManager:
             canonical = obs.room_id
             self._observers.pop(canonical, None)
             self._observers.pop(obs.input_room_id, None)
+            self._followed_specs.pop(canonical, None)
+            self._followed_specs.pop(obs.input_room_id, None)
             stale_keys = [k for k, v in self._alias_index.items() if v == canonical or k == rid]
             for k in stale_keys:
                 self._alias_index.pop(k, None)
+            await asyncio.to_thread(self._save_followed_rooms_sync, list(self._followed_specs.values()))
 
         summary = obs.status()
         await obs.stop()

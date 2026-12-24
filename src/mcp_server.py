@@ -317,7 +317,8 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
     @mcp.tool(
         name="follow_room",
         description=(
-            "Add a Bilibili live room to this MCP server's local observation list (does NOT modify your Bilibili account's follow list). "
+            "Add a Bilibili live room to this MCP server's local observation list (does NOT modify your Bilibili account's follow list; "
+            "persisted across server restarts in data/followed_rooms.json). "
             "While offline, the server polls periodically and automatically starts audio X-ASR speech-to-text + danmaku/SC recording "
             "as soon as the streamer goes live. Safe to call repeatedly (idempotent). "
             "Note: when offline, title/streamer may be empty strings and live_time is null. "

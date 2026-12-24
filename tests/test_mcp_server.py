@@ -208,10 +208,83 @@ async def test_manager_follow_alias_limit_and_unfollow(tmp_path, monkeypatch):
     assert off_meta["retryable"] is False
     assert off_meta["error"]
 
-    # Unfollow frees slot
+    # Unfollow frees slot and updates followed_rooms.json
     stopped = await mgr.unfollow_room(777)
     assert stopped["stopped"] is True
     assert mgr.list_rooms() == []
+    saved_after_unfollow = json.loads(cfg.followed_rooms_path.read_text(encoding="utf-8"))
+    assert saved_after_unfollow["rooms"] == []
+
+
+@pytest.mark.asyncio
+async def test_followed_rooms_persist_across_restart(tmp_path, monkeypatch):
+    cfg = Config()
+    cfg.app.data_dir = str(tmp_path / "data")
+    cfg.app.log_dir = str(tmp_path / "logs")
+    cfg.app.max_concurrent_rooms = 2
+
+    monkeypatch.setattr(
+        "src.core.manager.RoomObserver",
+        lambda c, spec, *, api, session, asr: _FakeObserver(c, spec.room_id, spec.room_id, alias=spec.alias),
+    )
+
+    async def _fake_create_session(_cfg, _cookies):
+        return _StubSession()
+
+    async def _fake_ensure_login(_session, _cfg, interactive=False):
+        return False, "", 0
+
+    monkeypatch.setattr("src.core.manager.create_session", _fake_create_session)
+    monkeypatch.setattr("src.core.manager.ensure_login", _fake_ensure_login)
+    monkeypatch.setattr("src.core.manager.BiliAPI", lambda _session, _cfg: _StubBiliAPI())
+
+    # First run: follow short room ID 777 (canonical 777000) and 888, then close cleanly
+    mgr1 = RoomManager(cfg, asr=_FakeASR())
+    await mgr1.start(warmup_asr=False)
+    await mgr1.follow_room(777, alias="主播A", asr_mode="stream")
+    await mgr1.follow_room(888, alias="主播B")
+    assert cfg.followed_rooms_path.is_file()
+    saved = json.loads(cfg.followed_rooms_path.read_text(encoding="utf-8"))
+    assert [r["room_id"] for r in saved["rooms"]] == [777000, 888]
+    assert saved["rooms"][0]["input_room_id"] == 777
+    assert saved["rooms"][0]["asr_mode"] == "stream"
+
+    # Graceful close must NOT wipe followed_rooms.json
+    await mgr1.close()
+    assert json.loads(cfg.followed_rooms_path.read_text(encoding="utf-8"))["rooms"] == saved["rooms"]
+
+    # Second run (simulated restart): both rooms auto-restored, short ID 777 works immediately
+    mgr2 = RoomManager(cfg, asr=_FakeASR())
+    await mgr2.start(warmup_asr=False)
+    try:
+        rooms = {r["room_id"]: r for r in mgr2.list_rooms()}
+        assert set(rooms.keys()) == {777000, 888}
+        assert rooms[777000]["alias"] == "主播A"
+        assert rooms[888]["alias"] == "主播B"
+        # Short room ID alias works right after restart
+        snap = mgr2.get_snapshot(777, window_sec=0.0)
+        assert snap["room"]["room_id"] == 777000
+
+        # Unfollowing 888 persists removal so third restart only restores 777000
+        await mgr2.unfollow_room(888)
+    finally:
+        await mgr2.close()
+
+    mgr3 = RoomManager(cfg, asr=_FakeASR())
+    await mgr3.start(warmup_asr=False)
+    try:
+        assert [r["room_id"] for r in mgr3.list_rooms()] == [777000]
+    finally:
+        await mgr3.close()
+
+    # Corrupt followed_rooms.json must not crash startup
+    cfg.followed_rooms_path.write_text("{broken json", encoding="utf-8")
+    mgr4 = RoomManager(cfg, asr=_FakeASR())
+    await mgr4.start(warmup_asr=False)
+    try:
+        assert mgr4.list_rooms() == []
+    finally:
+        await mgr4.close()
 
 
 def _blocks(result):
