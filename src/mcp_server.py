@@ -503,7 +503,8 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
         description=(
             "Search or list earlier speech transcripts, regular danmaku, or SuperChats in a watched room's current live session. "
             "query uses case-insensitive substring matching (NOT regex/wildcards). "
-            "Pass query='' (empty string) to list the latest entries of the given kind (e.g. kind='super_chat' to list all SCs). "
+            "Pass query='' (empty string) to list entries of the given kind (e.g. kind='super_chat' to list all SCs). "
+            "order: 'desc' (default, newest first, returns the latest N entries) or 'asc' (oldest first, returns earliest N). "
             "kind: 'all' | 'speech' | 'danmaku' | 'super_chat'."
         ),
     )
@@ -512,13 +513,17 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
         query: str = "",
         kind: str = "all",
         limit: int = 20,
+        order: str = "desc",
     ) -> str:
         try:
             rid = _validate_room_id(room_id, required=True)
             lim = _validate_bounded_int("limit", limit, min_val=1, max_val=MAX_LIMIT_CEILING)
             if kind not in {"all", "speech", "danmaku", "super_chat"}:
                 raise ValueError(f"invalid kind: {kind} (expected all|speech|danmaku|super_chat)")
-            res = manager.search_history(rid, query, kind=kind, limit=lim)
+            ord_val = (order or "desc").strip().lower()
+            if ord_val not in {"desc", "asc"}:
+                raise ValueError(f"invalid order: {order} (expected desc|asc)")
+            res = manager.search_history(rid, query, kind=kind, limit=lim, order=ord_val)
             return _json_text(res)
         except Exception as exc:  # noqa: BLE001
             return _json_text(_error_payload("search_live_history", exc, room_id=room_id))
@@ -528,9 +533,10 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
     @mcp.tool(
         name="list_sessions",
         description=(
-            "List archived (and currently live checkpointed) sessions stored on disk. "
-            "Each session includes state ('live' | 'ended'), live_time (when the streamer started broadcasting), "
-            "and observed_* fields (the time span actually observed by this server, which may start after live_time). "
+            "List observation sessions stored on disk (pure local read, does not query Bilibili live status). "
+            "Each session includes session_state ('observing' = currently being recorded by this server | "
+            "'archived' = observation session ended/archived; does NOT necessarily mean the streamer went offline — use get_room_info for live status), "
+            "live_time (when the streamer started broadcasting), and observed_* fields (the span actually observed). "
             "Filter optionally by room_id, query (matches streamer/alias/title/area), and trailing days (0 = all)."
         ),
     )
@@ -563,7 +569,7 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
             "Read a chronological time slice of a session by session_id (from list_sessions or search_sessions). "
             "start_min is measured relative to that session's observed_started_at (NOT wall clock), so always pair "
             "offset_min from search_sessions with its exact session_id. "
-            "format: 'text' (default, compact timeline_text only to save tokens), 'json' (structured items only), or 'both'. "
+            "format: 'text' (default, compact timeline_text only to save tokens), 'json' (structured items; sender_uid is included on non-anonymous danmaku/super_chat items), or 'both'. "
             "Defaults to speech + SuperChats (include_danmaku=false); follow next_after_ts / next_start_min when has_more=true."
         ),
     )
@@ -610,6 +616,7 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
         description=(
             "Search or list entries across one session_id or recent archived sessions. "
             "query uses case-insensitive substring matching (NOT regex/wildcards); pass query='' to list entries of the given kind. "
+            "order: 'desc' (default, newest first, returns the latest N hits) or 'asc' (oldest first, returns earliest N). "
             "Each hit returns session_id and offset_min (minutes since that session's observed_started_at): "
             "always pass BOTH session_id and start_min=max(0, offset_min-2) into get_session_timeline to expand context. "
             "kind: 'all' | 'speech' | 'danmaku' | 'super_chat'."
@@ -622,11 +629,15 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
         kind: str = "all",
         days: int = 7,
         limit: int = 30,
+        order: str = "desc",
     ) -> str:
         try:
             rid = _validate_room_id(room_id, required=False)
             d = _validate_bounded_int("days", days, min_val=0, max_val=MAX_DAYS)
             lim = _validate_bounded_int("limit", limit, min_val=1, max_val=MAX_LIMIT_CEILING)
+            ord_val = (order or "desc").strip().lower()
+            if ord_val not in {"desc", "asc"}:
+                raise ValueError(f"invalid order: {order} (expected desc|asc)")
             active_ids = manager.active_session_ids()
             res = await asyncio.to_thread(
                 manager.sessions.search_sessions,
@@ -636,6 +647,7 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
                 kind=kind,
                 days=d,
                 limit=lim,
+                order=ord_val,
                 active_session_ids=active_ids,
             )
             return _json_text(res)

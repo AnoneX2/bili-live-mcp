@@ -162,7 +162,7 @@ class RoomObserver:
             "state": self.state,
             "is_live": self.is_live,
             "title": self.title,
-            "uname": self.uname,
+            "streamer": self.uname,
             "area_name": self.area_name,
             "online": self.online,
             "live_time": self._live_time,
@@ -240,9 +240,10 @@ class RoomObserver:
         *,
         kind: str = "all",
         limit: int = 20,
+        order: str = "desc",
     ) -> List[Dict[str, Any]]:
         self.touch()
-        return self._ctx.search(query, kind=kind, limit=limit, streamer=self.uname)
+        return self._ctx.search(query, kind=kind, limit=limit, order=order, streamer=self.uname)
 
     # ---------------------------------------------------------------- Main Loop
 

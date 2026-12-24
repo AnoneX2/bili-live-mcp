@@ -183,9 +183,9 @@ def _session_summary(
 
     return {
         "session_id": session_id,
-        "state": "live" if is_live else "ended",
+        "session_state": "observing" if is_live else "archived",
         "room_id": int(dump.get("room_id") or 0),
-        "streamer": str(dump.get("uname") or dump.get("streamer") or ""),
+        "streamer": str(dump.get("streamer") or dump.get("uname") or ""),
         "alias": str(dump.get("alias") or ""),
         "title": str(dump.get("title") or ""),
         "area_name": str(dump.get("area_name") or ""),
@@ -441,12 +441,15 @@ class SessionStore:
         kind: str = "all",  # all | speech | danmaku | super_chat
         days: int = 7,
         limit: int = 30,
+        order: str = "desc",  # desc (newest first) | asc (oldest first)
         now: Optional[float] = None,
         active_session_ids: Optional[AbstractSet[str]] = None,
     ) -> Dict[str, Any]:
         """Case-insensitive substring search across archived sessions (empty query lists all matching `kind`)."""
         if kind not in {"all", "speech", "danmaku", "super_chat"}:
             raise ValueError(f"invalid kind: {kind} (expected all|speech|danmaku|super_chat)")
+        if order not in {"desc", "asc"}:
+            raise ValueError(f"invalid order: {order} (expected desc|asc)")
         if days < 0:
             raise ValueError("days must be >= 0")
         if limit < 1:
@@ -467,8 +470,7 @@ class SessionStore:
         include_danmaku = kind in {"all", "danmaku"}
         include_sc = kind in {"all", "super_chat"}
 
-        hits: List[Dict[str, Any]] = []
-        searched_sessions = 0
+        loaded_sessions: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
         for file in files:
             dump = self._load_file(file)
             if dump is None:
@@ -480,7 +482,16 @@ class SessionStore:
                 ref_ts = max(summary["observed_updated_at"], summary["observed_started_at"])
                 if cutoff > 0 and ref_ts > 0 and ref_ts < cutoff:
                     continue
+            loaded_sessions.append((summary, dump))
 
+        loaded_sessions.sort(
+            key=lambda pair: pair[0]["observed_started_at"],
+            reverse=(order == "desc"),
+        )
+
+        hits: List[Dict[str, Any]] = []
+        searched_sessions = 0
+        for summary, dump in loaded_sessions:
             searched_sessions += 1
             entries = _extract_entries(
                 dump,
@@ -489,8 +500,9 @@ class SessionStore:
                 include_super_chats=include_sc,
             )
             base_ts = _session_base_ts(dump, entries)
+            iter_entries = reversed(entries) if order == "desc" else entries
 
-            for entry in entries:
+            for entry in iter_entries:
                 if needle:
                     haystack = f"{entry.get('sender', '')} {entry['text']}".lower()
                     if needle not in haystack:
@@ -499,7 +511,7 @@ class SessionStore:
                 hit: Dict[str, Any] = {
                     "session_id": summary["session_id"],
                     "offset_min": offset_min,
-                    "session_state": summary["state"],
+                    "session_state": summary["session_state"],
                     "room_id": summary["room_id"],
                     "streamer": summary["streamer"],
                     "alias": summary["alias"],
@@ -524,6 +536,7 @@ class SessionStore:
         return {
             "query": query,
             "kind": kind,
+            "order": order,
             "searched_sessions": searched_sessions,
             "count": len(hits),
             "hits": hits,

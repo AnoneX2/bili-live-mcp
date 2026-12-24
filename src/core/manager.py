@@ -179,8 +179,8 @@ class RoomManager:
         return {
             "room_id": init.room_id,
             "input_room_id": int(room_id),
-            "uid": info.uid or init.uid,
-            "uname": info.uname,
+            "streamer_uid": info.uid or init.uid,
+            "streamer": info.uname,
             "title": info.title,
             "area_name": info.area_name,
             "online": info.online,
@@ -332,7 +332,7 @@ class RoomManager:
             return frame, {
                 "room_id": obs.room_id,
                 "title": obs.title,
-                "uname": obs.uname,
+                "streamer": obs.uname,
                 "ts": frame.ts,
                 "width": frame.width,
                 "height": frame.height,
@@ -433,17 +433,19 @@ class RoomManager:
         *,
         kind: str = "all",
         limit: int = 20,
+        order: str = "desc",
     ) -> Dict[str, Any]:
         obs = self._find_observer(int(room_id))
         if obs is None:
             raise KeyError(
                 f"room {room_id} is not being watched. Call watch_room({room_id}) first."
             )
-        hits = obs.search_history(query, kind=kind, limit=limit)
+        hits = obs.search_history(query, kind=kind, limit=limit, order=order)
         return {
             "room_id": obs.room_id,
             "query": query,
             "kind": kind,
+            "order": order,
             "count": len(hits),
             "hits": hits,
         }

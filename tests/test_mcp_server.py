@@ -76,7 +76,7 @@ class _FakeObserver:
             "state": self.state,
             "is_live": self.is_live,
             "title": self.title,
-            "uname": self.uname,
+            "streamer": self.uname,
             "area_name": self.area_name,
             "online": self.online,
             "transcript_count": self.ctx.transcript_count,
@@ -106,9 +106,9 @@ class _FakeObserver:
         self.touch()
         return Frame(jpeg=b"\xff\xd8\xff\xe0FAKEJPEG\xff\xd9", ts=5010.0, width=640, height=360)
 
-    def search_history(self, query: str = "", *, kind: str = "all", limit: int = 20):
+    def search_history(self, query: str = "", *, kind: str = "all", limit: int = 20, order: str = "desc"):
         self.touch()
-        return self.ctx.search(query, kind=kind, limit=limit, streamer=self.uname)
+        return self.ctx.search(query, kind=kind, limit=limit, order=order, streamer=self.uname)
 
 
 class _StubBiliAPI:
@@ -223,10 +223,17 @@ async def test_mcp_tools_direct_invocation(tmp_path, monkeypatch):
         "search_sessions",
     } <= names
 
+    # Call get_room_info -> uses `streamer` and `streamer_uid`
+    info_res = json.loads(_blocks(await mcp.call_tool("get_room_info", {"room_id": 777}))[0].text)
+    assert info_res["streamer"] == "Streamer_777000"
+    assert info_res["streamer_uid"] == 100
+    assert "uname" not in info_res
+
     # Call watch_room
     watch_blocks = _blocks(await mcp.call_tool("watch_room", {"room_id": 777, "alias": "Demo"}))
     watch_payload = json.loads(watch_blocks[0].text)
     assert watch_payload["room"]["room_id"] == 777000
+    assert watch_payload["room"]["streamer"] == "Streamer_777000"
 
     # Call get_live_snapshot (default format="text", include_frame=False -> compact text only, no duplicate items)
     snap_blocks = _blocks(await mcp.call_tool("get_live_snapshot", {"room_id": 777, "window_sec": 0}))

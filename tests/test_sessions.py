@@ -33,9 +33,9 @@ def test_super_chats_are_never_evicted_by_danmaku_flood(tmp_path):
     dump = ctx.export_session(
         1001, "测试直播", "2026-12-23 20:00:00", uname="主播A", alias="A哥", area_name="聊天", final=False
     )
-    assert dump["state"] == "live"
+    assert dump["session_state"] == "observing"
     assert dump["ended_at"] is None
-    assert dump["uname"] == "主播A"
+    assert dump["streamer"] == "主播A"
     assert dump["alias"] == "A哥"
     assert dump["area_name"] == "聊天"
     assert len(dump["super_chats"]) == 1
@@ -102,18 +102,18 @@ def test_session_store_live_state_format_and_empty_query(tmp_path):
 
     store = SessionStore(cfg)
 
-    # 1. list_sessions reports state="live" & ended_at=None when session_id is active
+    # 1. list_sessions reports session_state="observing" & ended_at=None when session_id is active
     live_list = store.list_sessions(days=7, now=now, active_session_ids={s1_id})
     assert len(live_list) == 1
-    assert live_list[0]["state"] == "live"
+    assert live_list[0]["session_state"] == "observing"
     assert live_list[0]["ended_at"] is None
     assert live_list[0]["ended_time"] is None
     assert live_list[0]["streamer"] == "主播A"
     assert live_list[0]["observed_min"] == 90.0
 
-    # Without active_session_ids, it is reported as state="ended" with ended_at populated
+    # Without active_session_ids, it is reported as session_state="archived" with ended_at populated
     ended_list = store.list_sessions(days=7, now=now)
-    assert ended_list[0]["state"] == "ended"
+    assert ended_list[0]["session_state"] == "archived"
     assert ended_list[0]["ended_at"] is not None
 
     # 2. list_sessions filters by alias
@@ -166,20 +166,26 @@ def test_session_store_live_state_format_and_empty_query(tmp_path):
     assert tiny1["items"][0]["ts"] < tiny2["items"][0]["ts"]
     assert len(tiny1["items"]) + len(tiny2["items"]) == 5
 
-    # 7. search_sessions with keyword & unified `sender`/`streamer` fields
-    hits = store.search_sessions("BOSS", days=7, now=now)
-    assert hits["count"] == 2
-    assert hits["hits"][0]["kind"] == "super_chat"
-    assert hits["hits"][0]["sender"] == "老板"
-    assert hits["hits"][0]["streamer"] == "主播A"
-    assert hits["hits"][1]["kind"] == "speech"
-    assert hits["hits"][1]["sender"] == "主播A"
-    assert hits["hits"][1]["offset_min"] == 40.0
+    # 7. search_sessions with default order="desc" returns newest hit first, order="asc" oldest first
+    hits_desc = store.search_sessions("BOSS", days=7, now=now)
+    assert hits_desc["count"] == 2
+    assert hits_desc["order"] == "desc"
+    assert hits_desc["hits"][0]["kind"] == "speech"
+    assert hits_desc["hits"][0]["sender"] == "主播A"
+    assert hits_desc["hits"][0]["offset_min"] == 40.0
+    assert hits_desc["hits"][1]["kind"] == "super_chat"
+    assert hits_desc["hits"][1]["sender"] == "老板"
+    assert hits_desc["hits"][1]["streamer"] == "主播A"
+
+    hits_asc = store.search_sessions("BOSS", days=7, order="asc", now=now)
+    assert hits_asc["hits"][0]["kind"] == "super_chat"
+    assert hits_asc["hits"][1]["kind"] == "speech"
 
     # 8. search_sessions with empty query lists all matching entries of `kind`
     all_sc_hits = store.search_sessions("", kind="super_chat", days=0, now=now)
     assert all_sc_hits["count"] == 2
     assert all(h["kind"] == "super_chat" for h in all_sc_hits["hits"])
+    assert all_sc_hits["hits"][0]["ts"] > all_sc_hits["hits"][1]["ts"]
 
     # 9. Path traversal rejected
     with pytest.raises(ValueError, match="invalid session_id"):

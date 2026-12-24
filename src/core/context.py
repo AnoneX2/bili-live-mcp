@@ -266,11 +266,14 @@ class RoomContext:
         *,
         kind: str = "all",  # all | speech | danmaku | super_chat
         limit: int = 20,
+        order: str = "desc",  # desc (newest first) | asc (oldest first)
         streamer: str = "",
     ) -> List[Dict[str, Any]]:
         """Case-insensitive substring search (empty query lists all matching entries of `kind`)."""
         if kind not in {"all", "speech", "danmaku", "super_chat"}:
             raise ValueError(f"invalid kind: {kind} (expected all|speech|danmaku|super_chat)")
+        if order not in {"desc", "asc"}:
+            raise ValueError(f"invalid order: {order} (expected desc|asc)")
         if limit < 1:
             raise ValueError("limit must be >= 1")
         limit = min(int(limit), 100)
@@ -289,7 +292,9 @@ class RoomContext:
                 if needle not in haystack:
                     continue
             hits.append(entry)
-        return hits[-limit:]
+        if order == "desc":
+            return list(reversed(hits))[:limit]
+        return hits[:limit]
 
     # ---------------------------------------------------------- Persistence
 
@@ -308,8 +313,9 @@ class RoomContext:
         observed_sec = round(max(0.0, now - self.started_at), 1)
         return {
             "room_id": room_id,
-            "state": "ended" if final else "live",
+            "session_state": "archived" if final else "observing",
             "final": bool(final),
+            "streamer": uname,
             "uname": uname,
             "alias": alias,
             "title": title,

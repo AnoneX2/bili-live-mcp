@@ -22,10 +22,10 @@ Read-only **Model Context Protocol (MCP)** server that gives AI agents (Pi, Deep
 | `get_live_snapshot(room_id, window_sec=300, since_ts=0, max_danmaku=50, max_chars=6000, include_frame=False, fresh_frame=False, format="text")` | Fetch merged chronological `[主播]` + `[弹幕]`/`[SC]` timeline + `latest_ts` cursor + current account `uname`/`uid`. `format`: `text` (default, compact with viewer UIDs), `json`, or `both`. |
 | `get_live_frame(room_id, fresh=True, return_format="image")` | Capture a JPEG frame (works on both watched and unwatched live rooms). `return_format`: `image` (MCP `ImageContent`), `file` (saved path), or `base64` (JSON). |
 | `send_danmaku(room_id, message, reply_mid=0)` | Send a normal or `reply_mid` danmaku (requires `data/cookies.json`); returns structured `ok`, `error_code`, `retryable`, `bili_code`, and `bili_message` so agents avoid blind retry loops. |
-| `search_live_history(room_id, query="", kind="all", limit=20)` | Case-insensitive substring search (pass `query=""` to list all matching entries of `kind`) across the current live session buffer (up to 6,000 speech + 5,000 danmaku + 1,000 SCs). |
-| `list_sessions(room_id=0, query="", days=7, limit=20)` | List archived/live sessions with `state` (`live` \| `ended`), streamer, alias, title, `live_time`, `observed_*` span, and counts. |
+| `search_live_history(room_id, query="", kind="all", limit=20, order="desc")` | Substring search or `query=""` list-all by `kind` across the current live buffer; `order`: `desc` (newest first, default) or `asc` (oldest first). |
+| `list_sessions(room_id=0, query="", days=7, limit=20)` | List sessions on disk with `session_state` (`observing` \| `archived`), `streamer`, `alias`, `title`, `live_time`, `observed_*` span, and counts. |
 | `get_session_timeline(session_id, start_min=0, duration_min=30, after_ts=0, include_danmaku=False, include_super_chats=True, max_chars=8000, format="text")` | Read chronological slices of a session (`start_min` is relative to `observed_started_at`). `format`: `text` (default), `json`, or `both`. |
-| `search_sessions(query="", room_id=0, session_id="", kind="all", days=7, limit=30)` | Substring search (or `query=""` list-all by `kind`) across sessions; returns `session_id` + `offset_min` to pair with `get_session_timeline`. |
+| `search_sessions(query="", room_id=0, session_id="", kind="all", days=7, limit=30, order="desc")` | Substring search or `query=""` list-all across sessions (`order`: `desc` newest first or `asc` oldest first); returns `session_id` + `offset_min` to pair with `get_session_timeline`. |
 
 **Resources**:
 - `bili://rooms` — JSON status of watched rooms

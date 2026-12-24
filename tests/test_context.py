@@ -79,14 +79,19 @@ def test_search_history_empty_query_list_all_and_export_restore():
     assert dm_hits[0]["sender"] == "粉丝A"
     assert dm_hits[0]["sender_uid"] == 1
 
-    # Empty query lists all entries of the requested kind (e.g. list all SuperChats!)
+    # Empty query lists all entries of the requested kind; order="desc" returns newest first, "asc" oldest first
     all_scs = ctx.search("", kind="super_chat")
     assert len(all_scs) == 1
     assert all_scs[0]["sender"] == "老板B"
     assert all_scs[0]["text"] == "加油打野"
 
+    speech_desc = ctx.search("", kind="speech", limit=1, order="desc")
+    assert speech_desc[0]["text"] == "准备开团了"
+    speech_asc = ctx.search("", kind="speech", limit=1, order="asc")
+    assert speech_asc[0]["text"] == "这把选亚索走中路"
+
     dump = ctx.export_session(room_id=12345, title="排位冲分", live_time="2026-12-23 20:00:00", final=True)
-    assert dump["state"] == "ended"
+    assert dump["session_state"] == "archived"
     assert dump["ended_at"] is not None
     restored = RoomContext(cfg)
     assert restored.restore(dump) is True
