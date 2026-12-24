@@ -27,7 +27,7 @@ from .core.manager import ASRUnavailableError, RoomLimitError, RoomManager
 from .util.log import get_logger
 from .util.timezone import format_timestamp
 
-logger = get_logger("mcp")
+logger = get_logger("bili.mcp")
 
 # Strict parameter ceilings at the MCP boundary (F-06)
 MAX_CHARS_CEILING = 50_000
@@ -230,6 +230,56 @@ def build_transport_security(cfg: Config) -> TransportSecuritySettings:
     return TransportSecuritySettings(enable_dns_rebinding_protection=False)
 
 
+class RequestLogMiddleware:
+    """Pure ASGI request/response timing logger for MCP HTTP traffic (streaming-safe, skips /healthz)."""
+
+    def __init__(self, app: ASGIApp, skip_paths: Sequence[str] = ("/healthz",)):
+        self._app = app
+        self._skip = set(skip_paths)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self._app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        if path in self._skip:
+            await self._app(scope, receive, send)
+            return
+
+        method = scope.get("method", "?")
+        sid = ""
+        for key, value in scope.get("headers") or ():
+            if key.lower() == b"mcp-session-id":
+                raw_sid = value.decode("latin-1").strip()
+                sid = raw_sid[:8]
+                break
+        sid_tag = f" sid={sid}" if sid else ""
+
+        t0 = time.perf_counter()
+        status_code: Optional[int] = None
+        logger.info("HTTP -> %s %s%s", method, path, sid_tag)
+
+        async def _send_wrapper(message: Dict[str, Any]) -> None:
+            nonlocal status_code
+            if message.get("type") == "http.response.start":
+                status_code = int(message.get("status", 0))
+            await send(message)
+
+        try:
+            await self._app(scope, receive, _send_wrapper)
+        finally:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            logger.info(
+                "HTTP <- %s %s status=%s elapsed_ms=%.1f%s",
+                method,
+                path,
+                status_code if status_code is not None else "disconnected",
+                elapsed_ms,
+                sid_tag,
+            )
+
+
 class BearerAuthMiddleware:
     """Pure ASGI Bearer token guard (streaming-safe, never buffers SSE/chunked responses)."""
 
@@ -255,6 +305,7 @@ class BearerAuthMiddleware:
                 break
 
         if not auth_header or not hmac.compare_digest(auth_header, self._expected):
+            logger.warning("HTTP 401 unauthorized %s %s", scope.get("method", "?"), path)
             resp = JSONResponse(
                 {"error_code": "unauthorized", "error": "Missing or invalid Bearer token"},
                 status_code=401,
@@ -377,11 +428,14 @@ def create_mcp_server(manager: RoomManager, cfg: Config) -> FastMCP:
         ),
     )
     async def list_followed_rooms() -> str:
+        t0 = time.perf_counter()
+        rooms = manager.list_rooms()
+        _log_tool_done("list_followed_rooms", t0, ok=True, count=len(rooms))
         return _json_text(
             {
                 "account": manager.account_info(),
                 "max_concurrent_rooms": cfg.app.max_concurrent_rooms,
-                "rooms": manager.list_rooms(),
+                "rooms": rooms,
             }
         )
 
@@ -802,6 +856,7 @@ def build_http_app(manager: RoomManager, cfg: Config, *, warmup_asr: bool = True
 
     mcp = create_mcp_server(manager, cfg)
     inner_app: Starlette = mcp.streamable_http_app()
+    inner_app.add_middleware(RequestLogMiddleware)
 
     @asynccontextmanager
     async def combined_lifespan(app: Starlette):
