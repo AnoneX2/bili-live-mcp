@@ -1,11 +1,15 @@
 # bili-live-mcp
 
-**Model Context Protocol (MCP)** server that gives AI agents (Pi, DeepSeek Harness, Claude, Cursor, custom agents) real-time perception and danmaku interaction for Bilibili live streams:
+**English** | [简体中文](README.zh-CN.md)
+
+**Model Context Protocol (MCP)** server that gives AI agents (Pi, DeepSeek Harness, Claude, Cursor, custom agents) real-time perception, archived session history, and danmaku interaction for Bilibili live streams:
 
 - **Audio -> Text (Local CPU X-ASR)**: pulls pure-audio FLV streams via `ffmpeg`, decodes Chinese/English speech locally with `sherpa-onnx` + X-ASR (`segment` VAD mode or low-latency `stream` mode) — no GPU and no paid ASR API required.
-- **Live Danmaku & SuperChat**: WBI-signed Bilibili WebSocket (`blivedm` + anti-`-352` patch), merged chronologically with speech transcripts.
+- **Live Danmaku & SuperChat**: WBI-signed Bilibili WebSocket (`blivedm` + anti-`-352` patch), merged chronologically with speech transcripts and protected against SC eviction.
 - **On-Demand Video Frames**: captures downscaled JPEG frames only when requested (or optionally on an interval) to minimize cloud bandwidth.
-- **Cloud-Ready Daemon**: runs 24/7 over **Streamable HTTP** with Bearer token authentication and `/healthz` health checks, plus local **stdio** support.
+- **Archived Session History**: automatically checkpoints and archives speech transcripts, danmaku, and SuperChats to disk (`data/sessions/`) so agents can review or search past broadcasts even after the stream ends.
+- **Agent-Driven Danmaku Sending**: optional `send_danmaku` tool supporting normal danmaku and `reply_mid` viewer replies with structured `error_code` / `retryable` classification.
+- **Cloud-Ready Daemon**: runs 24/7 over **Streamable HTTP** with Bearer token authentication, persistent followed-room recovery across restarts, and `/healthz` health checks, plus local **stdio** support.
 
 > Extracted from [AnoneX2/bilibot-live](https://github.com/AnoneX2/bilibot-live) with all autonomous LLM/prompt/reply-engine/web-panel components stripped out, exposing live stream perception, session history, and explicit agent-driven danmaku sending via MCP.
 
