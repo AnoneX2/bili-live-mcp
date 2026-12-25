@@ -20,7 +20,7 @@
 | 工具 | 用途 |
 |---|---|
 | `get_room_info(room_id)` | 轻量查询直播间元数据（开播状态、标题、主播名、分区、在线人数、`live_time` 未开播为 `null`），不加入关注也不拉流。 |
-| `follow_room(room_id, alias="", asr_mode="", enable_periodic_frame=None)` | 将房间加入本 MCP 服务的本地关注列表（**不会**修改 B 站账号关注列表；持久化在 `data/followed_rooms.json` 中重启自动恢复）。未开播时定时轮询，开播后自动启动语音转写与弹幕采集。 |
+| `follow_room(room_id, alias="", asr_mode="", enable_periodic_frame=None)` | 将房间加入本 MCP 服务的本地关注列表（**不会**修改 B 站账号关注列表；持久化在 `data/followed_rooms.json` 中重启自动恢复）。**默认最多同时关注 3 个房间**（可通过 `.env` 中的 `BILI_MCP_MAX_ROOMS` 或 `config.yaml` 中的 `app.max_concurrent_rooms` 修改上限）。未开播时定时轮询，开播后自动启动语音转写与弹幕采集。 |
 | `unfollow_room(room_id)` | 将房间移出本地关注列表，关闭 `ffmpeg` 与弹幕 WebSocket，归档当前场次并释放并发槽位。 |
 | `list_followed_rooms()` | 列出所有本地关注的房间、开播/离线状态、拉流与弹幕健康度、缓冲条数以及当前登录的 B 站账号（`uname`/`uid`）。 |
 | `get_live_snapshot(room_id, window_sec=300, since_ts=0, since_seq=0, max_danmaku=50, max_chars=6000, include_frame=False, fresh_frame=False, format="text")` | 获取按时间顺序合并的 `[主播]` + `[弹幕]`/`[SC]` 时间线、无损增量游标 `latest_seq` / `latest_ts` 以及当前账号 `uname`/`uid`。`format` 支持 `text`（默认，含观众 UID）、`json` 或 `both`。 |
@@ -138,7 +138,7 @@ python -m src.app serve --transport stdio
 | `BILI_MCP_ALLOWED_HOSTS` | *（空）* | 逗号分隔的 Host 白名单，用于在反向代理后启用严格 DNS Rebinding 防护 |
 | `BILI_MCP_TRANSPORT` | `streamable-http` | `streamable-http` 或 `stdio` |
 | `BILI_MCP_ROOMS` | *（空）* | 启动时自动预关注的房间号列表（逗号分隔） |
-| `BILI_MCP_MAX_ROOMS` | `3` | 最大并发关注房间数 |
+| `BILI_MCP_MAX_ROOMS` | `3` | 最大并发关注房间数（默认 **3 个关注位置**以保护共享 CPU X-ASR 性能；可在 `.env` 中修改 `BILI_MCP_MAX_ROOMS` 或在 `config.yaml` 中修改 `app.max_concurrent_rooms`，环境变量优先） |
 | `BILI_MCP_IDLE_UNFOLLOW_SEC` | `0` | 超过 N 秒未被查询自动取消关注（`0` = 禁用，24/7 常驻关注请保持 `0`；兼容旧名 `BILI_MCP_IDLE_UNWATCH_SEC`） |
 | `BILI_MCP_RETENTION_DAYS` | `7` | 历史场次存档与转写记录保留天数（`0` = 永久保留） |
 | `ASR_MODE` | `segment` | `segment`（VAD 断句）或 `stream`（低延迟流式） |

@@ -20,7 +20,7 @@
 | Tool | Purpose |
 |---|---|
 | `get_room_info(room_id)` | Lightweight metadata lookup (online status, title, streamer, area, viewer count, `live_time` or `null` when offline) without following or starting streams. |
-| `follow_room(room_id, alias="", asr_mode="", enable_periodic_frame=None)` | Add a room to this MCP server's local observation list (does NOT modify your Bilibili account follow list; persisted across restarts in `data/followed_rooms.json`). Polls while offline and starts ASR + danmaku automatically when live. |
+| `follow_room(room_id, alias="", asr_mode="", enable_periodic_frame=None)` | Add a room to this MCP server's local observation list (does NOT modify your Bilibili account follow list; persisted across restarts in `data/followed_rooms.json`). **Default limit: up to 3 concurrent followed rooms** (configurable via `BILI_MCP_MAX_ROOMS` or `app.max_concurrent_rooms` in `config.yaml`). Polls while offline and starts ASR + danmaku automatically when live. |
 | `unfollow_room(room_id)` | Remove a room from this MCP server's local observation list, close `ffmpeg`/WS, save session archive, and free a slot. |
 | `list_followed_rooms()` | List all followed rooms, live/offline state, stream health, buffered counts, and your Bilibili account (`uname`/`uid`). |
 | `get_live_snapshot(room_id, window_sec=300, since_ts=0, since_seq=0, max_danmaku=50, max_chars=6000, include_frame=False, fresh_frame=False, format="text")` | Fetch merged chronological `[主播]` + `[弹幕]`/`[SC]` timeline + lossless `latest_seq` / `latest_ts` cursors + current account `uname`/`uid`. `format`: `text` (default, compact with viewer UIDs), `json`, or `both`. |
@@ -138,7 +138,7 @@ Works out of the box without `config.yaml` (copy `config.example.yaml` to `confi
 | `BILI_MCP_ALLOWED_HOSTS` | *(empty)* | Comma-separated Host allowlist enabling strict DNS rebinding protection behind reverse proxies |
 | `BILI_MCP_TRANSPORT` | `streamable-http` | `streamable-http` or `stdio` |
 | `BILI_MCP_ROOMS` | *(empty)* | Comma-separated room IDs to follow automatically on boot |
-| `BILI_MCP_MAX_ROOMS` | `3` | Max concurrent followed rooms |
+| `BILI_MCP_MAX_ROOMS` | `3` | Max concurrent followed rooms (default `3` slots to protect shared CPU X-ASR; change via `.env` `BILI_MCP_MAX_ROOMS` or `app.max_concurrent_rooms` in `config.yaml`, with env taking precedence) |
 | `BILI_MCP_IDLE_UNFOLLOW_SEC` | `0` | Auto-unfollow rooms idle for N seconds (`0` = disabled, keep `0` for 24/7 following; alias `BILI_MCP_IDLE_UNWATCH_SEC` also supported) |
 | `BILI_MCP_RETENTION_DAYS` | `7` | Days to retain archived sessions & transcripts (`0` = keep forever) |
 | `ASR_MODE` | `segment` | `segment` (VAD) or `stream` (low latency) |
